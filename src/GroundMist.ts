@@ -43,6 +43,13 @@ export interface GroundMistOptions {
   /** Static obstacle slots (1..12, default 4). */
   obstacles?: number;
   /**
+   * Seconds for a cut to heal: back to the authored sources, and back to the ambient (default 2.5
+   * and 4). Long enough that a wake lingers and the wind can carry the banks before they re-form.
+   */
+  recovery?: { sources?: number; ambient?: number };
+  /** The ambient banks: contrast 0 is a flat sheet, 0.5 deep banks (default 0.35); wavelength in metres (default 12). */
+  banks?: { contrast?: number; wavelength?: number };
+  /**
    * A host-owned frame to write into instead of a new one, so a program the host compiled against
    * it keeps serving when windows are rebuilt (a dungeon's room, then the overworld's scrolling window).
    * Its terrain is used in place of `terrain`.
@@ -85,7 +92,7 @@ export class GroundMist {
   readonly frame: MistFrame;
   /** The current density/heat field as a texture node; re-pointed every update(), never rebuilt. */
   readonly densityNode: ReturnType<typeof texture>;
-  /** The current velocity field (RG cells per second, V = +Z) as a texture node, re-pointed every update(). */
+  /** The current velocity field (RG cells per second, V = +Z; the air's disturbance, without the wind) as a texture node, re-pointed every update(). */
   readonly velocityNode: ReturnType<typeof texture>;
 
   private readonly volumes: [THREE.Mesh, THREE.Mesh] | null;
@@ -100,6 +107,9 @@ export class GroundMist {
   private readonly forward = new THREE.Vector2();
   private readonly scratch = new THREE.Vector3();
   private readonly sceneProxy = new THREE.Scene();
+  /** The wind in world metres per second, and how far it has carried the mist's detail. */
+  private readonly windMetres = new THREE.Vector2();
+  private readonly driftMetres = new THREE.Vector2();
   private _visible = true;
 
   /** True when the renderer runs on the WebGPU backend, which the compute solver needs. */
@@ -140,6 +150,8 @@ export class GroundMist {
     p.groundFlow = true;
     p.dynamicFog = false;
     p.groundVolume = true;
+    this.solver.setRecovery(options.recovery?.sources ?? 2.5, options.recovery?.ambient ?? 4);
+    this.solver.setAmbientBanks(options.banks?.contrast ?? 0.35, options.banks?.wavelength ?? 12);
     const center = options.center ? new THREE.Vector2(options.center.x, 'z' in options.center ? options.center.z : options.center.y) : new THREE.Vector2();
     this.window = new SimulationWindow({ width: this.width, depth: this.depth, resolution, lookAhead: 0, recenterFraction: 0.2 }, center);
     this.frame = options.frame ?? createMistFrame({ terrain: options.terrain ?? flatTerrain });
@@ -192,7 +204,7 @@ export class GroundMist {
     return this.solver.scalarFields[this.solver.currentScalarFieldIndex]!;
   }
 
-  /** The current velocity field texture (RG cells per second, V = +Z); changes every update(). */
+  /** The current velocity field texture (RG cells per second, V = +Z; the disturbance, without the wind); changes every update(). */
   get velocityTexture(): THREE.StorageTexture {
     return this.solver.velocityFields[this.solver.currentVelocityFieldIndex]!;
   }
@@ -249,9 +261,35 @@ export class GroundMist {
     this.frame.pointLights[index]?.radiance.value.setRGB(0, 0, 0);
   }
 
-  /** Broad world-space wind the whole field drifts toward, m/s. */
+  /**
+   * Broad world-space wind the whole field drifts toward, m/s. The field's velocity relaxes to it
+   * over about a second, and the ambient banks and the march's detail are carried along with it
+   * (`drift`), so the mist reads as weather passing even where nothing disturbs it.
+   */
   setWind(worldVelocity: THREE.Vector3): void {
+    this.windMetres.set(worldVelocity.x, worldVelocity.z);
+    this.frame.wind.value.copy(this.windMetres);
     this.solver.setGroundWind(this.cellsPerSecond(worldVelocity.x, worldVelocity.z));
+  }
+
+  /** World metres the wind has carried the mist's detail so far; also written to `frame.drift`. */
+  get drift(): THREE.Vector2 {
+    return this.driftMetres;
+  }
+
+  /** Seconds for a cut to heal back to the sources and to the ambient (see the options). */
+  setRecovery(sourceSeconds: number, ambientSeconds: number): void {
+    this.solver.setRecovery(sourceSeconds, ambientSeconds);
+  }
+
+  /** The ambient banks' contrast (0..0.5) and wavelength in metres (see the options). */
+  setBanks(contrast: number, wavelengthMetres: number): void {
+    this.solver.setAmbientBanks(contrast, wavelengthMetres);
+  }
+
+  /** The share of a mover's speed at which it parts the mist ahead of it (default 0.9; 0 only stirs). */
+  setMoverPush(share: number): void {
+    this.solver.setMoverPush(share);
   }
 
   /**
@@ -378,6 +416,10 @@ export class GroundMist {
 
   /** Advances the solver one step and selects the current field for rendering. */
   update(dt: number): void {
+    // The wind carries the detail at the solver's own clamped step, so both stay in step.
+    this.driftMetres.addScaledVector(this.windMetres, Math.min(Math.max(dt, 1 / 240), 1 / 30));
+    this.frame.drift.value.copy(this.driftMetres);
+    this.solver.setAmbientDrift(this.driftMetres);
     for (const [i, s] of this.stamps.entries()) {
       if (s.ttl === Infinity || s.ttl <= 0) continue;
       s.ttl -= dt;
@@ -417,6 +459,7 @@ export class GroundMist {
     const c = this.window.getCenter();
     this.frame.worldCenter.value.copy(c);
     this.solver.setRoomBounds(this.frame.boundsMin.value.x > -1e5, c);
+    this.solver.setAmbientAnchor(c);
     this.group.position.set(c.x, this.baseHeight, c.y);
   }
 

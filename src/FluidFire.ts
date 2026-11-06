@@ -221,6 +221,17 @@ export class FluidFire {
   private readonly uAmbientDensity = uniform(0);
   private readonly uAmbientHeat = uniform(0);
   private readonly uGroundWindVelocity = uniform(new THREE.Vector2());
+  // The ambient pattern is anchored in world metres (a scrolling window does not drag it along) and
+  // drifts with the wind: `uAmbientDrift` is how far the wind has carried it. Contrast and wavelength shape the banks.
+  private readonly uAmbientOrigin = uniform(new THREE.Vector2());
+  private readonly uAmbientDrift = uniform(new THREE.Vector2());
+  private readonly uAmbientContrast = uniform(0.3);
+  private readonly uAmbientWavelength = uniform(12);
+  // Rates (per second) at which a cut field settles back to its sources and to the ambient.
+  private readonly uSourceRefillRate = uniform(1.4);
+  private readonly uAmbientRelaxRate = uniform(1.2);
+  // The share of a mover's speed its push gives the mist ahead of it (the conservative transport).
+  private readonly uMoverPush = uniform(0.9);
   private readonly uScrollCells = uniform(new THREE.Vector2());
   private readonly uEmitterUv = uniform(new THREE.Vector2(0.5, 0.045));
   private readonly uPointerUv = uniform(new THREE.Vector2(-10, -10));
@@ -528,6 +539,37 @@ export class FluidFire {
     this.uAmbientHeat.value = THREE.MathUtils.clamp(heat, 0, 2);
   }
 
+  /** World X/Z of the field's centre, so the ambient banks stay put when the window scrolls. */
+  setAmbientAnchor(worldCenter: THREE.Vector2): void {
+    this.uAmbientOrigin.value.copy(worldCenter);
+  }
+
+  /** How far (world metres) the wind has carried the ambient banks; the host integrates its wind. */
+  setAmbientDrift(driftMetres: THREE.Vector2): void {
+    this.uAmbientDrift.value.copy(driftMetres);
+  }
+
+  /** The ambient banks: contrast 0 is a flat sheet, 0.5 deep banks; wavelength in world metres. */
+  setAmbientBanks(contrast: number, wavelengthMetres: number): void {
+    this.uAmbientContrast.value = THREE.MathUtils.clamp(contrast, 0, 0.5);
+    this.uAmbientWavelength.value = Math.max(0.5, wavelengthMetres);
+  }
+
+  /**
+   * How long a cut takes to heal: time constants (seconds) for the field to climb back to its
+   * sources and to the ambient. Short and a wake vanishes behind the walker; long and the wind
+   * has time to carry the banks and gaps it finds.
+   */
+  setRecovery(sourceSeconds: number, ambientSeconds: number): void {
+    this.uSourceRefillRate.value = 1 / Math.max(0.05, sourceSeconds);
+    this.uAmbientRelaxRate.value = 1 / Math.max(0.05, ambientSeconds);
+  }
+
+  /** The share of a mover's speed at which it shoves the mist ahead of it, 0 (stir only) to 1. */
+  setMoverPush(share: number): void {
+    this.uMoverPush.value = THREE.MathUtils.clamp(share, 0, 1.5);
+  }
+
   /** World-space rectangle used by the room mask (setRoomBounds enables it). */
   setBounds(bounds: FluidBounds): void {
     this.roomMin.value.set(bounds.minX, bounds.minZ);
@@ -720,10 +762,13 @@ export class FluidFire {
 
     this.slashDispatches = 0;
     const slashSpeed=this.uGroundSlash.reduce((sum,slash,i)=>sum+(slash.value.w>0?this.uGroundBlastShape[i]!.value.w*(Math.abs(slash.value.x)+Math.abs(slash.value.y)):0),0);
-    if(this.parameters.groundFlow && (slashSpeed>0 || !this.slashReady)) {
+    // Movers part the mist through the same transport; the fastest one sets the substep count.
+    const moverSpeed=this.uGroundMoverShape.reduce((best,shape,i)=>Math.max(best,shape.value.w>0?this.uGroundMoverVelocity[i]!.value.length()*this.uMoverPush.value:0),0);
+    const displacement=Math.max(slashSpeed,moverSpeed);
+    if(this.parameters.groundFlow && (displacement>0 || !this.slashReady)) {
       // Compile both directions during startup, so the first swing does not stall.
       // Substep larger grid-space velocities instead of slowing cuts at higher resolution.
-      this.slashDispatches=slashSpeed>0?Math.min(12,Math.max(1,Math.ceil(slashSpeed*dt/0.8))):2;
+      this.slashDispatches=displacement>0?Math.min(12,Math.max(1,Math.ceil(displacement*dt/0.8))):2;
       this.slashDelta.value=dt/this.slashDispatches;
       for(let pass=0;pass<this.slashDispatches;pass++) {
         this.renderer.compute(this.transportSlash[this.scalarIndex]!);
@@ -1060,14 +1105,61 @@ export class FluidFire {
     return vec3(influenceTotal.min(1), velocity);
   }
 
-  private groundObstacleMask(fieldUv: TSLNode): TSLNode {
+  /**
+   * The push a moving body gives the mist it walks into: outward from the mover's centre, strongest
+   * ahead of it, in cells per second. Only the conservative transport reads it, so a walker parts
+   * the mist (a gap that heals behind it) instead of merely stirring a uniform blanket.
+   */
+  private groundMoverPush(fieldUv: TSLNode): TSLNode {
+    const push = vec2(0).toVar();
+    for (let index = 0; index < this.moverSlots; index += 1) {
+      const shape = this.uGroundMoverShape[index]!;
+      const moverVelocity = this.uGroundMoverVelocity[index]!;
+      const offset = fieldUv.sub(shape.xy);
+      const dist = offset.length();
+      const outward = offset.div(dist.add(0.0001));
+      const speed = moverVelocity.length();
+      const heading = moverVelocity.div(speed.add(0.0001));
+      // Outward all round, strongest ahead, so the gap it opens stays open a while behind.
+      const ahead = outward.dot(heading).mul(0.3).add(0.7);
+      const influence = float(1).sub(smoothstep(0, 1, dist.div(shape.z.max(0.001)))).mul(shape.w).mul(ahead);
+      push.addAssign(outward.mul(speed).mul(this.uMoverPush).mul(influence));
+    }
+    return push;
+  }
+
+  private groundObstacleMask(fieldUv: TSLNode, includeRoom = true): TSLNode {
     const mask = float(0).toVar('groundObstacleMask');
     for (let index = 0; index < this.obstacleSlots; index += 1) {
       const shape = this.uGroundObstacleShape[index]!;
       const influence = smoothstep(shape.z, shape.z.mul(0.78), distance(fieldUv, shape.xy)).mul(shape.w);
       mask.assign(max(mask, influence));
     }
-    return mask.max(float(1).sub(this.roomMask(fieldUv)));
+    return includeRoom ? mask.max(float(1).sub(this.roomMask(fieldUv))) : mask;
+  }
+
+  /**
+   * The wind as a background flow, cells per second: added to the field's velocity when anything
+   * is advected and never stored in it, because the projection seals the window and the room (no
+   * flow may cross their edges), so a stored uniform wind would be projected away. The field holds
+   * the disturbance of the air; the wind streams through it and refills the upwind edge from the
+   * ambient. Fire mode has no wind.
+   */
+  private windFlow(): TSLNode {
+    return this.uGroundWindVelocity.mul(this.uGroundFlow);
+  }
+
+  /** The ambient mist at a field position: the world-anchored banks the wind carries (the drift). */
+  private ambientAt(fieldUv: TSLNode): TSLNode {
+    const world: TSLNode = fieldUv.sub(0.5).mul(vec2(this.width, this.height)).add(this.uAmbientOrigin).sub(this.uAmbientDrift);
+    const k: TSLNode = float(6.2832).div(this.uAmbientWavelength);
+    const bank = world.x.mul(k.mul(0.9)).add(world.y.mul(k.mul(0.5))).add(this.uTime.mul(0.21)).sin()
+      .mul(world.y.mul(k.mul(1.1)).sub(world.x.mul(k.mul(0.35))).sub(this.uTime.mul(0.17)).sin());
+    const detail = world.x.mul(k.mul(2.3)).sub(world.y.mul(k.mul(1.7))).add(this.uTime.mul(0.3)).sin()
+      .mul(world.y.mul(k.mul(2.9)).add(world.x.mul(k.mul(1.3))).sin());
+    const ripple = bank.mul(0.75).add(detail.mul(0.25)).mul(this.uAmbientContrast).add(float(1).sub(this.uAmbientContrast));
+    const density: TSLNode = this.uAmbientDensity.mul(ripple).mul(this.uGroundFlow);
+    return vec2(density, ripple);
   }
 
   private buildSourceUpdate(): ComputeNode {
@@ -1100,7 +1192,8 @@ export class FluidFire {
   ): ComputeNode {
     const kernel = Fn(() => {
       const { x, y, indexUv, fieldUv } = this.coordinates();
-      const currentVelocity = this.texel(velocityRead, x, y).xy;
+      const wind = this.windFlow();
+      const currentVelocity = this.texel(velocityRead, x, y).xy.add(wind);
       const backtraceUv = fieldUv.sub(
         currentVelocity.mul(this.uDelta).div(this.resolution),
       );
@@ -1108,11 +1201,6 @@ export class FluidFire {
       const scalar = this.sampleBilinear(scalarRead, fieldUv);
       const retention = pow(this.uDissipation, this.uDelta.mul(60));
       velocity.mulAssign(retention);
-
-      // Wind is a broad target velocity, approached over time instead of a
-      // one-frame impulse. Fire mode keeps uGroundFlow at zero.
-      const windBlend = this.uGroundFlow.mul(this.uDelta).mul(0.85).clamp(0, 1);
-      velocity.assign(mix(velocity, this.uGroundWindVelocity, windBlend));
 
       const lift = scalar.g.mul(this.uBuoyancy).sub(scalar.r.mul(2.2));
       velocity.y.addAssign(lift.mul(this.uDelta));
@@ -1143,17 +1231,20 @@ export class FluidFire {
       const colliderBlend = colliderMask.mul(this.uDelta).mul(18).clamp(0, 1);
       velocity.assign(mix(velocity, this.uColliderVelocity, colliderBlend));
 
+      // A body moves through the air: its wake is its velocity relative to the wind.
       const mover = this.groundMoverSample(fieldUv);
       const moverBlend = mover.x.mul(this.uDelta).mul(18).clamp(0, 1);
-      velocity.assign(mix(velocity, mover.yz, moverBlend));
+      velocity.assign(mix(velocity, mover.yz.sub(wind.mul(mover.x.min(1))), moverBlend));
 
       // A swirl steers the flow rather than shoving it, so it builds over a few frames and holds.
       const vortex = this.groundVortexSample(fieldUv);
       const vortexBlend = vortex.x.mul(this.uGroundFlow).mul(this.uDelta).mul(9).clamp(0, 1);
       velocity.assign(mix(velocity, vortex.yz, vortexBlend));
 
-      If(this.groundObstacleMask(fieldUv).greaterThan(0.5), () => {
-        velocity.assign(vec2(0));
+      // Inside a pillar the air stands still, so the disturbance cancels the wind there and the
+      // projection bends the flow around it; the room's edge lets the wind through.
+      If(this.groundObstacleMask(fieldUv, false).greaterThan(0.5), () => {
+        velocity.assign(wind.negate());
       });
 
       If(this.isBoundary(x, y), () => {
@@ -1270,12 +1361,21 @@ export class FluidFire {
   ): ComputeNode {
     const kernel = Fn(() => {
       const { x, y, indexUv, fieldUv } = this.coordinates();
-      const velocity = this.sampleBilinear(velocityRead, fieldUv).xy;
+      const wind = this.windFlow();
+      const velocity = this.sampleBilinear(velocityRead, fieldUv).xy.add(wind);
       const backtraceUv = fieldUv.sub(velocity.mul(this.uDelta).div(this.resolution));
       const advected = this.sampleBilinear(scalarRead, backtraceUv).rg.toVar('advectedScalars');
+      // What the wind blows in from beyond the window or the room is the ambient out there.
+      const upwindInside = backtraceUv.x.greaterThan(0).and(backtraceUv.x.lessThan(1)).and(backtraceUv.y.greaterThan(0)).and(backtraceUv.y.lessThan(1))
+        .select(float(1), float(0)).mul(this.roomMask(backtraceUv));
+      advected.assign(mix(vec2(this.ambientAt(backtraceUv).x, 0), advected, upwindInside.max(float(1).sub(this.uGroundFlow))));
+      const ambientPattern = this.ambientAt(fieldUv);
+      const ambient = ambientPattern.x;
+      const ambientRipple = ambientPattern.y;
       const densityRetention = pow(this.uDissipation, this.uDelta.mul(60));
       const temperatureRetention = pow(this.uCooling, this.uDelta.mul(60));
-      advected.x.mulAssign(densityRetention);
+      // Only mist above the ambient dissipates; the blanket itself is held by the ambient alone.
+      advected.x.subAssign(max(advected.x.sub(ambient), 0).mul(float(1).sub(densityRetention)));
       advected.y.mulAssign(temperatureRetention);
 
       const sourceBrush = this.sourceBrushSample(fieldUv);
@@ -1284,14 +1384,10 @@ export class FluidFire {
       const source = mix(fireSource, groundSource.x, this.uGroundFlow);
       // Ground sources replenish gradually: a per-frame minimum instantly erases cuts.
       // The original fire source keeps its immediate injection behavior.
-      const refill = mix(float(1),float(1).sub(exp(this.uDelta.mul(-1.4))),this.uGroundFlow);
-      // Ambient mist is a slow floor with a world-anchored ripple, so a bare field reads as
-      // drifting banks rather than a flat sheet.
-      const ambientRipple = fieldUv.x.mul(23).add(fieldUv.y.mul(17)).add(this.uTime.mul(0.21)).sin()
-        .mul(fieldUv.y.mul(29).sub(fieldUv.x.mul(11)).sub(this.uTime.mul(0.17)).sin()).mul(0.3).add(0.7);
-      const ambient = this.uAmbientDensity.mul(ambientRipple).mul(this.uGroundFlow);
-      // ~0.8 s time constant: weather mist should read within a couple of seconds of the change.
-      const ambientBlend = float(1).sub(exp(this.uDelta.mul(-1.2)));
+      const refill = mix(float(1),float(1).sub(exp(this.uDelta.mul(this.uSourceRefillRate).negate())),this.uGroundFlow);
+      // Ambient mist is a slow floor with banks anchored in world metres and carried by the wind
+      // (the drift), so a bare field reads as weather passing rather than a sheet pinned to the window.
+      const ambientBlend = float(1).sub(exp(this.uDelta.mul(this.uAmbientRelaxRate).negate()));
       const densityTarget = max(source.mul(this.uInjectionDensity), ambient);
       advected.x.assign(mix(advected.x,max(advected.x, densityTarget),refill));
       advected.x.assign(mix(advected.x, max(advected.x, ambient), ambientBlend.mul(this.uGroundFlow)));
@@ -1312,8 +1408,8 @@ export class FluidFire {
     return kernel().compute(this.resolution * this.resolution).setName(name);
   }
 
-  /** Move existing mist out of a blade stroke with conservative donor-cell transfers.
-   * A divergence-free velocity alone cannot carve a gap through uniform density.
+  /** Move existing mist out of a blade stroke or a walking body with conservative donor-cell
+   * transfers. A divergence-free velocity alone cannot carve a gap through uniform density.
    * No density is deleted; each outgoing amount is gathered by its neighbour. */
   private buildSlashTransport(read:THREE.StorageTexture,write:THREE.StorageTexture):ComputeNode {
     return Fn(()=>{
@@ -1321,7 +1417,7 @@ export class FluidFire {
       const open=(at:TSLNode):TSLNode=>at.x.greaterThan(0).and(at.x.lessThan(1)).and(at.y.greaterThan(0)).and(at.y.lessThan(1))
         .and(this.groundObstacleMask(at).lessThanEqual(0.5)).select(float(1),float(0));
       const fractions=(at:TSLNode):TSLNode=>{
-        const velocity=this.groundBlastForce(at,true).toVar();
+        const velocity=this.groundBlastForce(at,true).add(this.groundMoverPush(at)).toVar();
         const transfer=vec4(velocity.x.max(0),velocity.x.negate().max(0),velocity.y.max(0),velocity.y.negate().max(0))
           .mul(this.slashDelta).mul(open(at))
           .mul(vec4(open(at.add(vec2(1/this.resolution,0))),open(at.sub(vec2(1/this.resolution,0))),open(at.add(vec2(0,1/this.resolution))),open(at.sub(vec2(0,1/this.resolution))))).toVar();

@@ -56,6 +56,10 @@ export interface MistFrame {
   heights: MistUniform<THREE.Vector4>;
   /** Terrain the mist hugs; flat when a host has none. */
   terrain: TerrainHeight;
+  /** The wind on world X/Z, metres per second, as the field streams with it; GroundMist sets it. */
+  wind: MistUniform<THREE.Vector2>;
+  /** World metres the wind has carried the mist's detail (the ceiling lobes, the breakup); GroundMist advances it. */
+  drift: MistUniform<THREE.Vector2>;
   /** Hard world-space X/Z edge (a room); ±1e6 when the window edge is the only limit. */
   boundsMin: MistUniform<THREE.Vector2>;
   boundsMax: MistUniform<THREE.Vector2>;
@@ -98,6 +102,8 @@ export function createMistFrame(options: MistFrameOptions = {}): MistFrame {
     cellSize: uniform(new THREE.Vector2(16 / 128, 16 / 128)),
     heights: uniform(new THREE.Vector4(0.02, 0.9, -4, 4)),
     terrain: options.terrain ?? flatTerrain,
+    wind: uniform(new THREE.Vector2()),
+    drift: uniform(new THREE.Vector2()),
     boundsMin: uniform(new THREE.Vector2(-1e6, -1e6)),
     boundsMax: uniform(new THREE.Vector2(1e6, 1e6)),
     steps: intUniform(48),
@@ -187,13 +193,15 @@ export function mistMarch(frame: MistFrame, inputs: MistMarchInputs): TSLNode {
     const fieldUv = mistWindowUv(frame, point.xz);
     const sample = sampleField(inputs.field, fieldUv.clamp(0, 1));
     const height = point.y.sub(frame.terrain.node(point.xz)).sub(baseHeight);
-    const lobe = point.x.mul(0.83).add(point.z.mul(0.37)).sin().mul(point.z.mul(1.07).sub(point.x.mul(0.21)).sin());
+    // The detail is anchored in the world but carried by the wind, like the field's banks.
+    const anchored = point.xz.sub(frame.drift);
+    const lobe = anchored.x.mul(0.83).add(anchored.y.mul(0.37)).sin().mul(anchored.y.mul(1.07).sub(anchored.x.mul(0.21)).sin());
     const localHeight = lobe.mul(frame.heightLobes).add(float(1).sub(frame.heightLobes)).mul(mistHeight);
     const heightProfile = smoothstep(0, 0.06, height).mul(float(1).sub(smoothstep(0.05, localHeight, height)));
     const edge = fieldUv.min(float(1).sub(fieldUv));
     const insideBounds = point.x.greaterThanEqual(frame.boundsMin.x).and(point.x.lessThanEqual(frame.boundsMax.x)).and(point.z.greaterThanEqual(frame.boundsMin.y)).and(point.z.lessThanEqual(frame.boundsMax.y)).select(float(1), float(0));
     const domain = smoothstep(0, 0.07, edge.x.min(edge.y)).mul(insideBounds);
-    const breakup = point.x.mul(2.3).add(point.y.mul(4.1)).sin().mul(point.z.mul(2.7).sub(point.y.mul(2.2)).sin()).mul(0.18).add(0.82);
+    const breakup = anchored.x.mul(2.3).add(point.y.mul(4.1)).sin().mul(anchored.y.mul(2.7).sub(point.y.mul(2.2)).sin()).mul(0.18).add(0.82);
     const density = sample.r.clamp(0, 1.6).mul(smoothstep(frame.densityEdge.x, frame.densityEdge.y, sample.r)).mul(heightProfile).mul(domain).mul(breakup);
     const alpha = float(1).sub(exp(density.mul(step).mul(frame.opticalDepthScale).mul(-0.62))).mul(frame.opacityScale).clamp(0, 1);
     const blocker = sampleField(inputs.field, fieldUv.add(frame.lightUvDirection.mul(0.045)).clamp(0, 1)).r;

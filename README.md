@@ -27,12 +27,14 @@ const mist = new GroundMist(renderer, { width: 16, depth: 16, height: 0.9, resol
 scene.add(mist.group);
 mist.setAmbient(0.4);                                   // baseline blanket
 mist.setPalette('#dfe7f1', '#ff9a4a');                  // cool mist, hot smoke
-mist.setWind(new THREE.Vector3(2, 0, 0.5));
+mist.setWind(new THREE.Vector3(2, 0, 0.5));            // streams the field, its banks and the march's detail; pillars deflect it
+mist.setRecovery(2.5, 4);                               // seconds for a cut to heal (sources, ambient)
+mist.setBanks(0.35, 12);                                // ambient bank contrast and wavelength (metres)
 mist.emit(position, 0.8, 1, { heat: 1.2, duration: 1.5 }); // a smoke source for 1.5 s
 mist.blast(position, 2.5, 5);                           // shove the mist outward
 mist.slash(position, yaw, 2.2, 0.5, 9);                 // a blade stroke: a curved band, 2.2 m half-length
 mist.vortex(position, 3, 4, 0.6, 1.5, 'orbit');         // a swirl: 4 m/s at the rim, drawn in, keyed
-mist.mover('player', position, velocity, 0.5);          // a wake, every frame while moving (false when full)
+mist.mover('player', position, velocity, 0.7);          // parts the mist ahead, a wake behind; every frame while moving
 mist.setObstacle('pillar-nw', position, 1.1);           // the mist flows around it
 mist.update(dt);                                        // before renderer.render()
 ```
