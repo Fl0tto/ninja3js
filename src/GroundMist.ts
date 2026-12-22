@@ -18,7 +18,7 @@ export interface GroundMistOptions {
   baseHeight?: number;
   /** Initial world centre of the window. */
   center?: THREE.Vector2 | THREE.Vector3;
-  /** Matching CPU/GPU terrain samplers; flat when omitted. */
+  /** Matching CPU/GPU terrain samplers, e.g. `heightfieldTerrain(grid)`; flat when omitted. */
   terrain?: TerrainHeight;
   /** Hard world-space edge for the mist (a room, an arena floor); the window edge otherwise. */
   bounds?: FluidBounds;
@@ -123,6 +123,7 @@ export class GroundMist {
   private readonly recovery: { sources: number; ambient: number };
   private ambientDensity = 0;
   private fillLeft = 0;
+  private terrainVersion: number | undefined;
   private _visible = true;
 
   /** True when the renderer runs on the WebGPU backend, which the compute solver needs. */
@@ -484,6 +485,7 @@ export class GroundMist {
       v.ttl -= dt;
       if (v.ttl <= 0) this.clearVortex(i);
     }
+    if (this.frame.terrain.version !== this.terrainVersion) this.fitTerrain();
     this.solver.update(dt);
     if (this.fillLeft > 0) {
       this.fillLeft -= step;
@@ -519,6 +521,21 @@ export class GroundMist {
     this.solver.setRoomBounds(this.frame.boundsMin.value.x > -1e5, c);
     this.solver.setAmbientAnchor(c);
     this.group.position.set(c.x, this.baseHeight, c.y);
+    this.fitTerrain();
+  }
+
+  /** Fits the marched slab to the heights under the window. */
+  private fitTerrain(): void {
+    const { terrain, heights } = this.frame;
+    const c = this.window.getCenter();
+    const [low, high] = terrain.boundsWithin?.(c.x - this.width / 2, c.y - this.depth / 2, c.x + this.width / 2, c.y + this.depth / 2) ?? terrain.bounds ?? [-4, 4];
+    this.terrainVersion = terrain.version;
+    heights.value.z = low;
+    heights.value.w = high;
+    for (const volume of this.volumes ?? []) {
+      volume.scale.y = high - low + this.height;
+      volume.position.y = (low + high + this.height) / 2;
+    }
   }
 
   private cellsPerSecond(x: number, z: number): THREE.Vector2 {
@@ -546,9 +563,6 @@ export class GroundMist {
 
   /** The ray-marched volume over one scalar field: a back-face box proxy running the shared march. */
   private makeVolume(fieldTexture: THREE.StorageTexture): THREE.Mesh {
-    const [terrainMin, terrainMax] = this.frame.terrain.bounds ?? [-4, 4];
-    const bottom = terrainMin + this.baseHeight;
-    const top = terrainMax + this.baseHeight + this.height;
     const material = new THREE.MeshBasicNodeMaterial();
     material.fragmentNode = Fn(() => {
       const direction: any = positionWorld.sub(cameraPosition).normalize();
@@ -560,8 +574,7 @@ export class GroundMist {
     material.depthWrite = false;
     material.depthTest = false;
     material.side = THREE.BackSide;
-    const volume = new THREE.Mesh(new THREE.BoxGeometry(this.width, top - bottom, this.depth), material);
-    volume.position.y = (top + bottom) / 2 - this.baseHeight;
+    const volume = new THREE.Mesh(new THREE.BoxGeometry(this.width, 1, this.depth), material);
     volume.frustumCulled = false;
     volume.renderOrder = 4;
     volume.name = 'Ground mist volume';

@@ -46,6 +46,21 @@ mist.update(dt);                                        // before renderer.rende
 Slot counts: 8 emits, 5 blasts/slashes, 3 vortices, and `movers` / `obstacles` chosen at construction
 (default 4 each, up to 12; every slot is unrolled into the solver shader, so size them for the host).
 
+### Mist on hills
+
+```ts
+import { GroundMist, heightfieldTerrain } from 'ninja3js';
+
+// World heights in metres, X fastest; the first row lies on minZ, the last on minZ + depth.
+const terrain = heightfieldTerrain({ heights, columns: 81, rows: 81, minX: -20, minZ: -20, width: 40, depth: 40 });
+const mist = new GroundMist(renderer, { terrain });
+terrain.set(nextGrid);                                  // an edit or a streamed chunk; no shader rebuild
+```
+
+The mist follows the surface, but its flow is still flat: it does not run downhill yet. Any other
+source of heights works by implementing `TerrainHeight` itself. `mist.html?terrain=hills` shows it, and
+`tools/heightfield-validation.ts` checks the GPU heights against the CPU ones.
+
 ### Drawing the mist yourself
 
 A host with its own depth source (a deferred look pass, a G-buffer) runs the solver headless and

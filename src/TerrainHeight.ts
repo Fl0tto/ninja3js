@@ -7,6 +7,10 @@ export interface TerrainHeight {
   bounds?: readonly [number, number];
   sample(x: number, z: number): number;
   node(xz: any): any;
+  /** Height bounds inside a world rectangle; lets a small window on a tall map stay a shallow slab. */
+  boundsWithin?(minX: number, minZ: number, maxX: number, maxZ: number): readonly [number, number];
+  /** Changes whenever the heights do, for terrain that can be edited. */
+  readonly version?: number;
 }
 
 export const flatTerrain: TerrainHeight = { bounds: [0, 0], sample: () => 0, node: () => float(0) };

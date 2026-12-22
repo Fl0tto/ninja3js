@@ -111,6 +111,9 @@ export function setMistFrameWindow(frame: MistFrame, options: Required<Omit<Mist
   frame.heights.value.set(options.baseHeight, options.height, terrainMin, terrainMax);
 }
 
+/** Coarse probes that locate the mist along a ray over uneven ground. */
+const SEARCH_STEPS = 16;
+
 /** Builds a frame with GroundMist's defaults; a host that composites the mist itself owns one. */
 export function createMistFrame(options: MistFrameOptions = {}): MistFrame {
   const frame: MistFrame = {
@@ -202,8 +205,26 @@ export function mistMarch(frame: MistFrame, inputs: MistMarchInputs): TSLNode {
   const slabB = boundsMax.sub(origin).mul(inverse);
   const near = slabA.min(slabB);
   const far = slabA.max(slabB);
-  const start = near.x.max(near.y).max(near.z).max(0);
-  const end = far.x.min(far.y).min(far.z).min(inputs.opaqueDistance);
+  const start = near.x.max(near.y).max(near.z).max(0).toVar();
+  const end = far.x.min(far.y).min(far.z).min(inputs.opaqueDistance).toVar();
+  // Over hills the slab is mostly clear air. A few coarse probes find where the ray is near the
+  // mist, so the real steps are spent there; the margin covers what lies between two probes.
+  If(frame.heights.w.sub(frame.heights.z).greaterThan(mistHeight.mul(0.5)).and(end.greaterThan(start)), () => {
+    const stride = end.sub(start).div(SEARCH_STEPS).toVar();
+    const margin = stride.mul(direction.y.abs().add(0.5)).mul(0.5);
+    const first = end.toVar();
+    const last = start.toVar();
+    Loop({ start: 0, end: SEARCH_STEPS, type: 'int' }, ({ i }: any) => {
+      const from = start.add(stride.mul(float(i)));
+      const at = origin.add(direction.mul(from.add(stride.mul(0.5))));
+      If(at.y.sub(frame.terrain.node(at.xz)).sub(baseHeight).lessThan(mistHeight.add(margin)), () => {
+        first.assign(first.min(from));
+        last.assign(from.add(stride));
+      });
+    });
+    start.assign(first);
+    end.assign(last);
+  });
   const step = end.sub(start).max(0).div(float(frame.steps));
   const transmittance = float(1).toVar();
   const radiance = vec3(0).toVar();

@@ -27,5 +27,7 @@ export { SimulationWindow } from './SimulationWindow';
 export type { SimulationWindowOptions, SimulationWindowShift } from './SimulationWindow';
 export { flatTerrain, demoTerrain, intersectTerrain } from './TerrainHeight';
 export type { TerrainHeight } from './TerrainHeight';
+export { heightfieldTerrain, HeightfieldTerrain } from './HeightfieldTerrain';
+export type { HeightGrid } from './HeightfieldTerrain';
 export { attackEnvelope } from './AttackEnvelope';
 export { slashDistance, slashDistanceNode, slashProfile } from './SlashShape';

@@ -69,11 +69,12 @@ The demo now runs the selected material's solver. Fog retains FluidFire; Sand, S
 
 ## Mist on real terrain
 
-Today a host can pass `GroundMist` a `TerrainHeight` (a CPU `sample` and a matching GPU `node`), and the
-drawn mist hugs it. Nothing builds one from a game's own data, and the flow itself treats the ground as flat.
+A host passes `GroundMist` a `TerrainHeight`, built from its height grid by `heightfieldTerrain()`, and the
+drawn mist hugs it. The flow itself still treats the ground as flat.
 
-- [ ] `heightfieldTerrain()`: build the CPU/GPU sampler pair and its bounds from a height grid (texture or array)
-- [ ] swap or stream that heightfield without rebuilding the shader (the sampler is currently baked into the march)
+- [x] `heightfieldTerrain()`: build the CPU/GPU sampler pair and its bounds from a height grid
+- [x] swap or stream that heightfield without rebuilding the shader (`set()`)
+- [x] fit the marched slab to the heights under the window, and spend the ray's steps near the mist
 - [ ] bake a heightfield from a navmesh or scene geometry, for hosts without a height grid
 - [ ] walkable mask from the same bake: walls and holes block the mist, beyond the current circular obstacles
 - [ ] slope-aware flow: mist drains downhill, pools in hollows and thins on ridges
