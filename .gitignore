@@ -6,3 +6,5 @@ FluidNinjaLive 2.0.0.56/
 .env
 .env.*
 !.env.example
+ninja_export/
+ninja_export.json
