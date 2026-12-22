@@ -44,9 +44,14 @@ export interface GroundMistOptions {
   obstacles?: number;
   /**
    * Seconds for a cut to heal: back to the authored sources, and back to the ambient (default 2.5
-   * and 4). Long enough that a wake lingers and the wind can carry the banks before they re-form.
+   * and 7). Long enough that a wake lingers and the wind can carry the banks before they re-form.
    */
   recovery?: { sources?: number; ambient?: number };
+  /**
+   * How soon stirred mist settles, per second (default 2.5). Higher is heavier: a trail stays open
+   * instead of being drawn shut by its own slipstream. 0 keeps the air swirling.
+   */
+  drag?: number;
   /** The ambient banks: contrast 0 is a flat sheet, 0.5 deep banks (default 0.35); wavelength in metres (default 12). */
   banks?: { contrast?: number; wavelength?: number };
   /**
@@ -70,6 +75,9 @@ type Slot = { ttl: number; key: string | null };
 
 const STAMP_SLOTS = 8;
 const BLAST_SLOTS = 5;
+/** A blanket raised from nothing rolls in at this pace (seconds) for this long, however slowly cuts heal. */
+const FILL_RATE = 0.5;
+const FILL_TIME = 2;
 
 /**
  * Host-facing ground mist: a bounded, player- or arena-centred 2D fluid field rendered as a
@@ -110,6 +118,9 @@ export class GroundMist {
   /** The wind in world metres per second, and how far it has carried the mist's detail. */
   private readonly windMetres = new THREE.Vector2();
   private readonly driftMetres = new THREE.Vector2();
+  private readonly recovery: { sources: number; ambient: number };
+  private ambientDensity = 0;
+  private fillLeft = 0;
   private _visible = true;
 
   /** True when the renderer runs on the WebGPU backend, which the compute solver needs. */
@@ -150,7 +161,9 @@ export class GroundMist {
     p.groundFlow = true;
     p.dynamicFog = false;
     p.groundVolume = true;
-    this.solver.setRecovery(options.recovery?.sources ?? 2.5, options.recovery?.ambient ?? 4);
+    this.recovery = { sources: options.recovery?.sources ?? 2.5, ambient: options.recovery?.ambient ?? 7 };
+    this.applyRecovery();
+    this.solver.setGroundDrag(options.drag ?? 2.5);
     this.solver.setAmbientBanks(options.banks?.contrast ?? 0.35, options.banks?.wavelength ?? 12);
     const center = options.center ? new THREE.Vector2(options.center.x, 'z' in options.center ? options.center.z : options.center.y) : new THREE.Vector2();
     this.window = new SimulationWindow({ width: this.width, depth: this.depth, resolution, lookAhead: 0, recenterFraction: 0.2 }, center);
@@ -220,8 +233,15 @@ export class GroundMist {
     this.placeGroup();
   }
 
-  /** Baseline mist the whole field relaxes toward (0 = none, 0.5 = a soft blanket, 1 = thick). */
+  /**
+   * Baseline mist the whole field relaxes toward (0 = none, 0.5 = a soft blanket, 1 = thick).
+   * Raised from none it rolls in within a couple of seconds; later changes follow the recovery time.
+   */
   setAmbient(density: number, heat = 0): void {
+    if (density <= 0) this.fillLeft = 0;
+    else if (this.ambientDensity <= 0) this.fillLeft = FILL_TIME;
+    this.ambientDensity = density;
+    this.applyRecovery();
     this.solver.setAmbientDensity(density, heat);
   }
 
@@ -231,20 +251,31 @@ export class GroundMist {
     this.frame.hotTint.value.set(hot);
   }
 
-  /** Overall thickness and the density threshold that shapes the visible edge. */
-  setLook(opts: { opacity?: number; opticalDepth?: number; edge?: [number, number]; lobes?: number; dither?: boolean; steps?: 24 | 48 | 96 }): void {
+  /**
+   * Overall thickness, the density threshold that shapes the visible edge, and the stylised shape:
+   * `lobes` (0..0.5) how deeply billows cut the ceiling, `wisps` (0..1) how torn thin mist is,
+   * `relief` (0..1) sunlit and shaded sides, `glow` the light seen through the mist toward the sun,
+   * `billowSize` the largest billows in metres. For a plain smooth sheet set the first four to 0.
+   */
+  setLook(opts: { opacity?: number; opticalDepth?: number; edge?: [number, number]; lobes?: number; wisps?: number; relief?: number; glow?: number; billowSize?: number; dither?: boolean; steps?: 24 | 48 | 96 }): void {
     if (opts.opacity !== undefined) this.frame.opacityScale.value = opts.opacity;
     if (opts.opticalDepth !== undefined) this.frame.opticalDepthScale.value = opts.opticalDepth;
     if (opts.edge) this.frame.densityEdge.value.set(opts.edge[0], opts.edge[1]);
     if (opts.lobes !== undefined) this.frame.heightLobes.value = opts.lobes;
+    if (opts.wisps !== undefined) this.frame.wisps.value = opts.wisps;
+    if (opts.relief !== undefined) this.frame.relief.value = opts.relief;
+    if (opts.glow !== undefined) this.frame.glow.value = opts.glow;
+    if (opts.billowSize !== undefined) this.frame.billowSize.value = Math.max(0.1, opts.billowSize);
     if (opts.dither !== undefined) this.frame.jitter.value = opts.dither ? 1 : 0;
     if (opts.steps !== undefined) this.frame.steps.value = opts.steps;
   }
 
+  /** `worldDirection` is the way the light travels (sun toward scene), so it points down for a sun. */
   setLighting(ambient: THREE.ColorRepresentation, directional: THREE.ColorRepresentation, worldDirection?: THREE.Vector3): void {
     this.frame.ambientColor.value.set(ambient);
     this.frame.lightColor.value.set(directional);
     if (worldDirection && worldDirection.lengthSq() > 1e-6) {
+      this.frame.lightDirection.value.copy(worldDirection).normalize();
       this.frame.lightUvDirection.value.set(worldDirection.x / this.width, worldDirection.z / this.depth).normalize();
     }
   }
@@ -279,7 +310,14 @@ export class GroundMist {
 
   /** Seconds for a cut to heal back to the sources and to the ambient (see the options). */
   setRecovery(sourceSeconds: number, ambientSeconds: number): void {
-    this.solver.setRecovery(sourceSeconds, ambientSeconds);
+    this.recovery.sources = sourceSeconds;
+    this.recovery.ambient = ambientSeconds;
+    this.applyRecovery();
+  }
+
+  /** How soon stirred mist settles, per second (see the options). */
+  setDrag(perSecond: number): void {
+    this.solver.setGroundDrag(perSecond);
   }
 
   /** The ambient banks' contrast (0..0.5) and wavelength in metres (see the options). */
@@ -417,7 +455,9 @@ export class GroundMist {
   /** Advances the solver one step and selects the current field for rendering. */
   update(dt: number): void {
     // The wind carries the detail at the solver's own clamped step, so both stay in step.
-    this.driftMetres.addScaledVector(this.windMetres, Math.min(Math.max(dt, 1 / 240), 1 / 30));
+    const step = Math.min(Math.max(dt, 1 / 240), 1 / 30);
+    this.driftMetres.addScaledVector(this.windMetres, step);
+    this.frame.time.value += step;
     this.frame.drift.value.copy(this.driftMetres);
     this.solver.setAmbientDrift(this.driftMetres);
     for (const [i, s] of this.stamps.entries()) {
@@ -436,6 +476,10 @@ export class GroundMist {
       if (v.ttl <= 0) this.clearVortex(i);
     }
     this.solver.update(dt);
+    if (this.fillLeft > 0) {
+      this.fillLeft -= step;
+      this.applyRecovery();
+    }
     this.sync();
   }
 
@@ -446,6 +490,11 @@ export class GroundMist {
       v.geometry.dispose();
       (v.material as THREE.Material).dispose();
     }
+  }
+
+  private applyRecovery(): void {
+    const { sources, ambient } = this.recovery;
+    this.solver.setRecovery(sources, this.fillLeft > 0 ? Math.min(ambient, FILL_RATE) : ambient);
   }
 
   private sync(): void {

@@ -22,15 +22,15 @@ renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
 renderer.setSize(window.innerWidth, window.innerHeight, false);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color('#0b1016');
+scene.background = new THREE.Color('#a9c6cf');
 const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 100);
 camera.position.set(0, 5.5, -11);
 camera.lookAt(0, 0.6, 0);
 
 const sun = new THREE.DirectionalLight('#ffffff', 2.4);
-sun.position.set(5, 10, -3);
-scene.add(sun, new THREE.AmbientLight('#8fa6c7', 0.8));
-const floor = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.MeshStandardNodeMaterial({ color: new THREE.Color('#3a4a3a'), roughness: 0.95 }));
+sun.position.set(6, 5, 9);
+scene.add(sun, new THREE.AmbientLight('#b4c8dc', 1.6));
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.MeshStandardNodeMaterial({ color: new THREE.Color('#4f7a35'), roughness: 0.95 }));
 floor.rotation.x = -Math.PI / 2;
 scene.add(floor);
 const walker = (color: string, x: number) => {
@@ -43,9 +43,10 @@ const a = walker('#4a8cff', -3);
 const b = walker('#ff6b4a', 3);
 
 const mist = new GroundMist(renderer, { width: 16, depth: 16, height: 0.9, resolution: 128 });
-mist.setAmbient(0.45);
-mist.setPalette('#dfe7f1', '#ff9a4a');
-mist.setLighting('#0b1420', '#9fb6d6', new THREE.Vector3(-0.5, -1, 0.3));
+mist.setAmbient(0.55);
+mist.setPalette('#ffffff', '#ff9a4a');
+mist.setLighting('#a9c0cb', '#fffaf0', sun.position.clone().negate());
+mist.setWind(new THREE.Vector3(0.35, 0, 0.12));
 scene.add(mist.group);
 
 let t = 0;
@@ -67,7 +68,7 @@ function tick(now: number): void {
   b.position.set(-Math.sin(t * 0.45) * 3.5, 0.8, -Math.cos(t * 0.45) * 3.5);
   for (const [key, m, prev] of [['a', a, prevA], ['b', b, prevB]] as const) {
     velocity.subVectors(m.position, prev).divideScalar(Math.max(dt, 1 / 240));
-    mist.mover(key, m.position, velocity, 0.6);
+    mist.mover(key, m.position, velocity, 0.85);
     prev.copy(m.position);
   }
   mist.emit(smoke, 0.7, 0.9, { heat: 1.2, velocity: new THREE.Vector3(0.3, 0, 0.1) }, 'smoke');

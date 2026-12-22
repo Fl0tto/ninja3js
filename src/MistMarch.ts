@@ -11,17 +11,20 @@ import {
   screenCoordinate,
   smoothstep,
   texture,
+  texture3D,
   uniform,
   vec2,
   vec3,
   vec4,
 } from 'three/tsl';
+import { mistBillowTexture, mistWispTexture } from './MistNoise';
 import { flatTerrain, type TerrainHeight } from './TerrainHeight';
 
 type TSLNode = any;
 
 /** A live TSL uniform node; hosts only ever touch `.value`, the march reads it as a node. */
 export type MistUniform<T> = T extends THREE.Vector2 ? UniformNode<'vec2', THREE.Vector2>
+  : T extends THREE.Vector3 ? UniformNode<'vec3', THREE.Vector3>
   : T extends THREE.Vector4 ? UniformNode<'vec4', THREE.Vector4>
   : T extends THREE.Color ? UniformNode<'color', THREE.Color>
   : UniformNode<'float', number>;
@@ -67,13 +70,27 @@ export interface MistFrame {
   jitter: MistUniform<number>;
   lightColor: MistUniform<THREE.Color>;
   ambientColor: MistUniform<THREE.Color>;
+  /** The light's travel direction on the field's U/V, unit length. */
   lightUvDirection: MistUniform<THREE.Vector2>;
+  /** The light's travel direction in the world, unit length: downward for a sun. */
+  lightDirection: MistUniform<THREE.Vector3>;
   baseTint: MistUniform<THREE.Color>;
   hotTint: MistUniform<THREE.Color>;
   densityEdge: MistUniform<THREE.Vector2>;
   opticalDepthScale: MistUniform<number>;
   opacityScale: MistUniform<number>;
+  /** How much the billows raise and lower the ceiling: 0 is a level sheet, 0.5 lets it touch the ground between puffs. */
   heightLobes: MistUniform<number>;
+  /** How far the fine noise eats into thin mist: 0 is a smooth sheet, 1 tears it into wisps. */
+  wisps: MistUniform<number>;
+  /** Sunlit and shaded sides on the billows, 0..1. */
+  relief: MistUniform<number>;
+  /** Extra light when looking through the mist toward the sun. */
+  glow: MistUniform<number>;
+  /** Size of the largest billows, metres. */
+  billowSize: MistUniform<number>;
+  /** Seconds of slow churn, so the billows roll even without wind; GroundMist advances it. */
+  time: MistUniform<number>;
   pointLights: readonly MistPointLight[];
 }
 
@@ -108,15 +125,21 @@ export function createMistFrame(options: MistFrameOptions = {}): MistFrame {
     boundsMax: uniform(new THREE.Vector2(1e6, 1e6)),
     steps: intUniform(48),
     jitter: uniform(1),
-    lightColor: uniform(new THREE.Color(0.55, 0.65, 0.8)),
-    ambientColor: uniform(new THREE.Color(0.05, 0.07, 0.11)),
-    lightUvDirection: uniform(new THREE.Vector2(-0.42, 0.34)),
+    lightColor: uniform(new THREE.Color(0.93, 0.91, 0.85)),
+    ambientColor: uniform(new THREE.Color(0.4, 0.5, 0.56)),
+    lightUvDirection: uniform(new THREE.Vector2(-0.42, 0.34).normalize()),
+    lightDirection: uniform(new THREE.Vector3(-0.42, -0.6, 0.34).normalize()),
     baseTint: uniform(new THREE.Color(1, 1, 1)),
     hotTint: uniform(new THREE.Color(1, 0.6, 0.3)),
     densityEdge: uniform(new THREE.Vector2(0.035, 0.22)),
-    opticalDepthScale: uniform(4.2),
+    opticalDepthScale: uniform(3.6),
     opacityScale: uniform(1),
-    heightLobes: uniform(0.22),
+    heightLobes: uniform(0.42),
+    wisps: uniform(0.9),
+    relief: uniform(0.6),
+    glow: uniform(0.6),
+    billowSize: uniform(2.2),
+    time: uniform(0),
     pointLights: Array.from({ length: 3 }, () => ({
       positionRange: uniform(new THREE.Vector4(0, 0, 0, 1)),
       radiance: uniform(new THREE.Color(0, 0, 0)),
@@ -155,8 +178,9 @@ export function mistWindowUv(frame: MistFrame, worldXZ: TSLNode): TSLNode {
 
 /**
  * The ground-mist ray march: integrates the field along one camera ray through the shallow slab
- * above the terrain, with a stylised density edge, world-anchored height lobes, one light-direction
- * density probe as a cheap self-shadow and up to three local scattering lights.
+ * above the terrain. Rolling billows shape the ceiling, finer wisps fray the thin parts, the sun
+ * lights one side of each billow and glows through the mist when looked at, one density probe toward
+ * the sun is a cheap self-shadow, and up to three local lights scatter.
  *
  * Returns `vec4(radiance, opacity)` with radiance un-premultiplied, so a host composites with
  * `colour = mix(colour, radiance, opacity)`.
@@ -184,6 +208,14 @@ export function mistMarch(frame: MistFrame, inputs: MistMarchInputs): TSLNode {
   const transmittance = float(1).toVar();
   const radiance = vec3(0).toVar();
   const noise = screenCoordinate.xy.dot(vec2(0.06711056, 0.00583715)).fract().mul(52.9829189).fract();
+  const billowNoise = mistBillowTexture();
+  const wispNoise = mistWispTexture();
+  // One tile holds four of the largest billows.
+  const billowScale = float(0.25).div(frame.billowSize);
+  const billow = (xz: TSLNode): TSLNode => sampleField(billowNoise, xz.mul(billowScale).add(vec2(0.004, 0.0027).mul(frame.time))).r;
+  const towardSun = frame.lightDirection.negate();
+  const sunFacing = direction.dot(towardSun).max(0);
+  const sunGlow = sunFacing.pow(5).mul(frame.glow);
   const offset = mix(float(0.5), noise.mul(0.9).add(0.05), frame.jitter);
   // A ray that never enters the slab (the sky, a wall above it, a surface in front of it) skips the
   // march: in a full-screen pass that is most of the picture.
@@ -195,18 +227,28 @@ export function mistMarch(frame: MistFrame, inputs: MistMarchInputs): TSLNode {
     const height = point.y.sub(frame.terrain.node(point.xz)).sub(baseHeight);
     // The detail is anchored in the world but carried by the wind, like the field's banks.
     const anchored = point.xz.sub(frame.drift);
-    const lobe = anchored.x.mul(0.83).add(anchored.y.mul(0.37)).sin().mul(anchored.y.mul(1.07).sub(anchored.x.mul(0.21)).sin());
-    const localHeight = lobe.mul(frame.heightLobes).add(float(1).sub(frame.heightLobes)).mul(mistHeight);
-    const heightProfile = smoothstep(0, 0.06, height).mul(float(1).sub(smoothstep(0.05, localHeight, height)));
+    const puff = billow(anchored);
+    const localHeight = float(1).sub(frame.heightLobes.mul(2).mul(float(1).sub(puff))).max(0.08).mul(mistHeight);
+    const relativeHeight = height.div(localHeight).clamp(0, 1);
+    const heightProfile = smoothstep(0, 0.06, height).mul(float(1).sub(smoothstep(0.25, 1, relativeHeight)));
     const edge = fieldUv.min(float(1).sub(fieldUv));
     const insideBounds = point.x.greaterThanEqual(frame.boundsMin.x).and(point.x.lessThanEqual(frame.boundsMax.x)).and(point.z.greaterThanEqual(frame.boundsMin.y)).and(point.z.lessThanEqual(frame.boundsMax.y)).select(float(1), float(0));
     const domain = smoothstep(0, 0.07, edge.x.min(edge.y)).mul(insideBounds);
-    const breakup = anchored.x.mul(2.3).add(point.y.mul(4.1)).sin().mul(anchored.y.mul(2.7).sub(point.y.mul(2.2)).sin()).mul(0.18).add(0.82);
-    const density = sample.r.clamp(0, 1.6).mul(smoothstep(frame.densityEdge.x, frame.densityEdge.y, sample.r)).mul(heightProfile).mul(domain).mul(breakup);
+    // Rotated against the billows so the two patterns never line up.
+    const wispPoint = vec3(anchored.x.mul(0.8).sub(anchored.y.mul(0.6)), height.mul(1.3), anchored.x.mul(0.6).add(anchored.y.mul(0.8)));
+    const wisp = (texture3D(wispNoise, wispPoint.mul(billowScale.mul(2.6)).sub(vec3(0.011, 0.016, -0.008).mul(frame.time))) as TSLNode).level(float(0)).r;
+    const torn = sample.r.sub(float(1).sub(wisp).mul(relativeHeight.mul(0.6).add(0.4)).mul(frame.wisps).mul(0.5)).max(0);
+    const density = torn.min(1.6).mul(smoothstep(frame.densityEdge.x, frame.densityEdge.y, torn)).mul(heightProfile).mul(domain);
+    // Clear air costs only the two lookups above.
+    If(density.greaterThan(0.0005), () => {
     const alpha = float(1).sub(exp(density.mul(step).mul(frame.opticalDepthScale).mul(-0.62))).mul(frame.opacityScale).clamp(0, 1);
-    const blocker = sampleField(inputs.field, fieldUv.add(frame.lightUvDirection.mul(0.045)).clamp(0, 1)).r;
+    const blocker = sampleField(inputs.field, fieldUv.sub(frame.lightUvDirection.mul(0.045)).clamp(0, 1)).r;
     const tint = mix(frame.baseTint, frame.hotTint, smoothstep(0.04, 0.5, sample.g));
-    const lighting = mix(frame.ambientColor, frame.lightColor, exp(blocker.mul(-1.1)).mul(0.65).add(0.2)).mul(tint).toVar();
+    // A billow is bright where the ceiling falls away toward the sun, and toward its top.
+    const slope = puff.sub(billow(anchored.sub(frame.lightDirection.xz.mul(frame.billowSize).mul(0.22))));
+    const shade = slope.mul(1.6).add(relativeHeight.sub(0.5).mul(0.7)).mul(frame.relief);
+    const sunlight = exp(blocker.mul(-0.9)).mul(0.55).add(0.35).add(shade).clamp(0, 1);
+    const lighting = mix(frame.ambientColor, frame.lightColor, sunlight).add(frame.lightColor.mul(sunGlow).mul(sunlight)).mul(tint).toVar();
     for (const light of frame.pointLights) {
       const delta = light.positionRange.xyz.sub(point);
       const dist = delta.length();
@@ -218,6 +260,7 @@ export function mistMarch(frame: MistFrame, inputs: MistMarchInputs): TSLNode {
     }
     radiance.addAssign(lighting.mul(alpha).mul(transmittance));
     transmittance.mulAssign(float(1).sub(alpha));
+    });
   });
   });
   const opacity = float(1).sub(transmittance);

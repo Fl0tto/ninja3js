@@ -28,8 +28,11 @@ scene.add(mist.group);
 mist.setAmbient(0.4);                                   // baseline blanket
 mist.setPalette('#dfe7f1', '#ff9a4a');                  // cool mist, hot smoke
 mist.setWind(new THREE.Vector3(2, 0, 0.5));            // streams the field, its banks and the march's detail; pillars deflect it
-mist.setRecovery(2.5, 4);                               // seconds for a cut to heal (sources, ambient)
+mist.setRecovery(2.5, 7);                               // seconds for a cut to heal (sources, ambient)
+mist.setDrag(2.5);                                      // how soon stirred mist settles, per second; higher is heavier, trails stay open
 mist.setBanks(0.35, 12);                                // ambient bank contrast and wavelength (metres)
+mist.setLighting('#a9c0cb', '#fffaf0', sunTravel);     // shade colour, sun colour, the way the sunlight travels (points down)
+mist.setLook({ lobes: 0.42, wisps: 0.9, relief: 0.6, glow: 0.6, billowSize: 2.2 }); // the stylised defaults; the first four at 0 = a plain sheet
 mist.emit(position, 0.8, 1, { heat: 1.2, duration: 1.5 }); // a smoke source for 1.5 s
 mist.blast(position, 2.5, 5);                           // shove the mist outward
 mist.slash(position, yaw, 2.2, 0.5, 9);                 // a blade stroke: a curved band, 2.2 m half-length

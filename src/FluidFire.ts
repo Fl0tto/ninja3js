@@ -232,6 +232,8 @@ export class FluidFire {
   private readonly uAmbientRelaxRate = uniform(1.2);
   // The share of a mover's speed its push gives the mist ahead of it (the conservative transport).
   private readonly uMoverPush = uniform(0.9);
+  /** Ground drag on the disturbance, per second: how soon stirred air settles. The wind is not slowed. */
+  private readonly uGroundDrag = uniform(0);
   private readonly uScrollCells = uniform(new THREE.Vector2());
   private readonly uEmitterUv = uniform(new THREE.Vector2(0.5, 0.045));
   private readonly uPointerUv = uniform(new THREE.Vector2(-10, -10));
@@ -563,6 +565,11 @@ export class FluidFire {
   setRecovery(sourceSeconds: number, ambientSeconds: number): void {
     this.uSourceRefillRate.value = 1 / Math.max(0.05, sourceSeconds);
     this.uAmbientRelaxRate.value = 1 / Math.max(0.05, ambientSeconds);
+  }
+
+  /** How soon stirred air settles, per second; 0 leaves it swirling. The wind is not slowed. */
+  setGroundDrag(perSecond: number): void {
+    this.uGroundDrag.value = THREE.MathUtils.clamp(perSecond, 0, 20);
   }
 
   /** The share of a mover's speed at which it shoves the mist ahead of it, 0 (stir only) to 1. */
@@ -1201,6 +1208,7 @@ export class FluidFire {
       const scalar = this.sampleBilinear(scalarRead, fieldUv);
       const retention = pow(this.uDissipation, this.uDelta.mul(60));
       velocity.mulAssign(retention);
+      velocity.mulAssign(exp(this.uGroundDrag.mul(this.uGroundFlow).mul(this.uDelta).negate()));
 
       const lift = scalar.g.mul(this.uBuoyancy).sub(scalar.r.mul(2.2));
       velocity.y.addAssign(lift.mul(this.uDelta));
@@ -1388,7 +1396,8 @@ export class FluidFire {
       // Ambient mist is a slow floor with banks anchored in world metres and carried by the wind
       // (the drift), so a bare field reads as weather passing rather than a sheet pinned to the window.
       const ambientBlend = float(1).sub(exp(this.uDelta.mul(this.uAmbientRelaxRate).negate()));
-      const densityTarget = max(source.mul(this.uInjectionDensity), ambient);
+      // Sources only: with the ambient in here too, a cut healed at both rates at once.
+      const densityTarget = source.mul(this.uInjectionDensity);
       advected.x.assign(mix(advected.x,max(advected.x, densityTarget),refill));
       advected.x.assign(mix(advected.x, max(advected.x, ambient), ambientBlend.mul(this.uGroundFlow)));
       const groundHeat = max(groundSource.w, this.uAmbientHeat.mul(ambientRipple));
