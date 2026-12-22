@@ -67,6 +67,18 @@ At 256², 100,000 simulated particles, 25% smoke render fraction and a 764 × 42
 
 The demo now runs the selected material's solver. Fog retains FluidFire; Sand, Snow and Grass each own two response textures. Sand also owns an outgoing-transfer texture and uses RGBA32F to limit mass drift. Solid surfaces have full coverage, vertex height displacement and slope normals. These are initial material implementations, not finished terrain systems. Terrain height and passive coverage now extend beyond the moving window. Next: reference-detail and Snow/Grass tuning.
 
+## Mist on real terrain
+
+Today a host can pass `GroundMist` a `TerrainHeight` (a CPU `sample` and a matching GPU `node`), and the
+drawn mist hugs it. Nothing builds one from a game's own data, and the flow itself treats the ground as flat.
+
+- [ ] `heightfieldTerrain()`: build the CPU/GPU sampler pair and its bounds from a height grid (texture or array)
+- [ ] swap or stream that heightfield without rebuilding the shader (the sampler is currently baked into the march)
+- [ ] bake a heightfield from a navmesh or scene geometry, for hosts without a height grid
+- [ ] walkable mask from the same bake: walls and holes block the mist, beyond the current circular obstacles
+- [ ] slope-aware flow: mist drains downhill, pools in hollows and thins on ridges
+- [ ] decide how overlapping floors (bridges, stairs) pick a level; one height per X/Z cannot hold both
+
 ## Shared encounter
 
 - [x] Contained clearing with simultaneous mist, Grass, Sand/Snow patches and reactive trees

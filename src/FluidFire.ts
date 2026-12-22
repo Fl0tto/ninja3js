@@ -91,6 +91,8 @@ export interface FluidFireParameters {
   velocityStrength: number;
   pointerStrength: number;
   pressureIterations: number;
+  /** Share of last frame's pressure the solve starts from, 0..1: a warm start that must not build up. */
+  pressureCarry: number;
   particleSize: number;
   renderFraction: number;
   softDepthDistance: number;
@@ -159,6 +161,7 @@ export class FluidFire {
     velocityStrength: 28,
     pointerStrength: 1.35,
     pressureIterations: 20,
+    pressureCarry: 1,
     particleSize: 0.13,
     renderFraction: 0.25,
     softDepthDistance: 0.32,
@@ -198,6 +201,8 @@ export class FluidFire {
   private readonly uFrame = uniform(0);
   private readonly uBuoyancy = uniform(this.parameters.buoyancy);
   private readonly uVorticity = uniform(this.parameters.vorticity);
+  /** The carry on a frame's first pressure pass, 1 on the rest. */
+  private readonly uPressureScale = uniform(1);
   private readonly uDissipation = uniform(this.parameters.dissipation);
   private readonly uCooling = uniform(this.parameters.cooling);
   private readonly uInjectionRadius = uniform(this.parameters.injectionRadius);
@@ -267,6 +272,10 @@ export class FluidFire {
   // Sized from the options, so they are filled in the constructor.
   private readonly uGroundMoverShape: TSLNode[];
   private readonly uGroundMoverVelocity: TSLNode[];
+  /** The sideways part of each wake, cells per second: it swings as the body walks, shedding eddies left and right. */
+  private readonly uGroundMoverSway: TSLNode[];
+  private readonly moverPhase: number[];
+  private moverCurl = 0;
   private readonly uGroundObstacleShape: TSLNode[];
   // Swirls: XY = centre in UV, Z = radius in UV, W = active. The spin uniform holds the
   // tangential speed at the rim (cells per second, sign = direction) in X and the radial
@@ -319,6 +328,8 @@ export class FluidFire {
     this.obstacleSlots = THREE.MathUtils.clamp(Math.round(options.obstacleSlots ?? DEFAULT_GROUND_OBSTACLE_COUNT), 1, MAX_GROUND_OBSTACLES);
     this.uGroundMoverShape = Array.from({ length: this.moverSlots }, () => uniform(new THREE.Vector4(0.5, 0.5, 0.01, 0)));
     this.uGroundMoverVelocity = Array.from({ length: this.moverSlots }, () => uniform(new THREE.Vector2()));
+    this.uGroundMoverSway = Array.from({ length: this.moverSlots }, () => uniform(new THREE.Vector2()));
+    this.moverPhase = Array.from({ length: this.moverSlots }, (_, i) => i * 2.4);
     this.uGroundObstacleShape = Array.from({ length: this.obstacleSlots }, () => uniform(new THREE.Vector4(0.5, 0.5, 0.01, 0)));
     if (options.bounds) this.setBounds(options.bounds);
 
@@ -567,6 +578,11 @@ export class FluidFire {
     this.uAmbientRelaxRate.value = 1 / Math.max(0.05, ambientSeconds);
   }
 
+  /** Sideways swing of a mover's wake as a share of its speed: 0 is a straight wake, 1 throws wide curls. */
+  setMoverCurl(share: number): void {
+    this.moverCurl = THREE.MathUtils.clamp(share, 0, 2);
+  }
+
   /** How soon stirred air settles, per second; 0 leaves it swirling. The wind is not slowed. */
   setGroundDrag(perSecond: number): void {
     this.uGroundDrag.value = THREE.MathUtils.clamp(perSecond, 0, 20);
@@ -743,6 +759,8 @@ export class FluidFire {
     this.uFogScatteringColor.value.copy(this.parameters.fogScatteringColor);
     this.uGroundFlow.value = this.parameters.groundFlow ? 1 : 0;
 
+    this.swayMovers(dt);
+
     this.applyPendingFieldScroll();
 
     this.renderer.compute(this.updateSources);
@@ -757,6 +775,7 @@ export class FluidFire {
 
     const iterations = THREE.MathUtils.clamp(Math.round(this.parameters.pressureIterations), 1, 40);
     for (let iteration = 0; iteration < iterations; iteration += 1) {
+      this.uPressureScale.value = iteration === 0 ? THREE.MathUtils.clamp(this.parameters.pressureCarry, 0, 1) : 1;
       this.renderer.compute(this.jacobi[this.pressureIndex]!);
       this.pressureIndex = 1 - this.pressureIndex;
     }
@@ -822,6 +841,23 @@ export class FluidFire {
       if (Array.isArray(mesh.material)) mesh.material.forEach((material) => material.dispose());
       else mesh.material?.dispose();
     });
+  }
+
+  /** Swings each wake by distance walked, not by time, so slow and fast bodies shed the same pattern. */
+  private swayMovers(dt: number): void {
+    for (let i = 0; i < this.moverSlots; i += 1) {
+      const shape = this.uGroundMoverShape[i]!.value as THREE.Vector4;
+      const velocity = this.uGroundMoverVelocity[i]!.value as THREE.Vector2;
+      const sway = this.uGroundMoverSway[i]!.value as THREE.Vector2;
+      if (shape.w <= 0 || this.moverCurl === 0) {
+        sway.set(0, 0);
+        continue;
+      }
+      // One left-right cycle per six body radii.
+      const radiusCells = Math.max(shape.z * this.resolution, 1);
+      this.moverPhase[i] = (this.moverPhase[i]! + (velocity.length() * dt * Math.PI * 2) / (radiusCells * 6)) % (Math.PI * 2);
+      sway.set(-velocity.y, velocity.x).multiplyScalar(this.moverCurl * Math.sin(this.moverPhase[i]!));
+    }
   }
 
   private makeField(): THREE.StorageTexture {
@@ -1081,7 +1117,7 @@ export class FluidFire {
       const moverVelocity = this.uGroundMoverVelocity[index]!;
       const influence = smoothstep(shape.z, float(0), distance(fieldUv, shape.xy)).mul(shape.w);
       influenceTotal.addAssign(influence);
-      velocity.addAssign(moverVelocity.mul(influence));
+      velocity.addAssign(moverVelocity.add(this.uGroundMoverSway[index]!).mul(influence));
     }
     return vec3(influenceTotal.min(1), velocity);
   }
@@ -1331,7 +1367,7 @@ export class FluidFire {
       const bottom = this.texel(pressureRead, x, y, 0, -1).r;
       const top = this.texel(pressureRead, x, y, 0, 1).r;
       const divergence = this.texel(this.divergence, x, y).r;
-      const pressure = left.add(right).add(bottom).add(top).sub(divergence).mul(0.25);
+      const pressure = left.add(right).add(bottom).add(top).mul(this.uPressureScale).sub(divergence).mul(0.25);
       textureStore(pressureWrite, indexUv, vec4(pressure, 0, 0, 1)).toWriteOnly();
     });
     return kernel().compute(this.resolution * this.resolution).setName(name);

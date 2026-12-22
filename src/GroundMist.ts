@@ -22,7 +22,7 @@ export interface GroundMistOptions {
   terrain?: TerrainHeight;
   /** Hard world-space edge for the mist (a room, an arena floor); the window edge otherwise. */
   bounds?: FluidBounds;
-  /** Jacobi iterations per step. Lower is cheaper and a little more compressible. */
+  /** Pressure passes per step (default 4). Each starts from the last frame's pressure, so few are enough. */
   pressureIterations?: number;
   /** Density dissipation per 60 Hz step (0.995 = lingering, 0.98 = quick fade). */
   dissipation?: number;
@@ -52,6 +52,8 @@ export interface GroundMistOptions {
    * instead of being drawn shut by its own slipstream. 0 keeps the air swirling.
    */
   drag?: number;
+  /** How far a mover's wake swings left and right, as a share of its speed (default 0.9): 0 is a straight wake. */
+  curl?: number;
   /** The ambient banks: contrast 0 is a flat sheet, 0.5 deep banks (default 0.35); wavelength in metres (default 12). */
   banks?: { contrast?: number; wavelength?: number };
   /**
@@ -157,13 +159,15 @@ export class GroundMist {
     p.injectionDensity = 1.2;
     p.injectionTemperature = 0;
     p.velocityStrength = 0;
-    p.pressureIterations = options.pressureIterations ?? 12;
+    p.pressureIterations = options.pressureIterations ?? 4;
+    p.pressureCarry = 0.99;
     p.groundFlow = true;
     p.dynamicFog = false;
     p.groundVolume = true;
     this.recovery = { sources: options.recovery?.sources ?? 2.5, ambient: options.recovery?.ambient ?? 7 };
     this.applyRecovery();
     this.solver.setGroundDrag(options.drag ?? 2.5);
+    this.solver.setMoverCurl(options.curl ?? 0.9);
     this.solver.setAmbientBanks(options.banks?.contrast ?? 0.35, options.banks?.wavelength ?? 12);
     const center = options.center ? new THREE.Vector2(options.center.x, 'z' in options.center ? options.center.z : options.center.y) : new THREE.Vector2();
     this.window = new SimulationWindow({ width: this.width, depth: this.depth, resolution, lookAhead: 0, recenterFraction: 0.2 }, center);
@@ -318,6 +322,11 @@ export class GroundMist {
   /** How soon stirred mist settles, per second (see the options). */
   setDrag(perSecond: number): void {
     this.solver.setGroundDrag(perSecond);
+  }
+
+  /** How far wakes swing left and right as movers walk (see the options). */
+  setCurl(share: number): void {
+    this.solver.setMoverCurl(share);
   }
 
   /** The ambient banks' contrast (0..0.5) and wavelength in metres (see the options). */
