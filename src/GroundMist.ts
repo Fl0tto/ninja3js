@@ -54,6 +54,8 @@ export interface GroundMistOptions {
   drag?: number;
   /** How far a mover's wake swings left and right, as a share of its speed (default 0.9): 0 is a straight wake. */
   curl?: number;
+  /** How fast mist slides down a 45° slope, m/s (default 0.35): it thins on ridges and pools in hollows. 0 is off. */
+  drain?: number;
   /** The ambient banks: contrast 0 is a flat sheet, 0.5 deep banks (default 0.35); wavelength in metres (default 12). */
   banks?: { contrast?: number; wavelength?: number };
   /**
@@ -124,6 +126,7 @@ export class GroundMist {
   private ambientDensity = 0;
   private fillLeft = 0;
   private terrainVersion: number | undefined;
+  private drain: number;
   private _visible = true;
 
   /** True when the renderer runs on the WebGPU backend, which the compute solver needs. */
@@ -150,6 +153,7 @@ export class GroundMist {
       bounds: options.bounds,
       moverSlots: options.movers,
       obstacleSlots: options.obstacles,
+      terrain: options.frame?.terrain ?? options.terrain,
     });
     const p = this.solver.parameters;
     p.buoyancy = 0;
@@ -169,6 +173,7 @@ export class GroundMist {
     this.applyRecovery();
     this.solver.setGroundDrag(options.drag ?? 2.5);
     this.solver.setMoverCurl(options.curl ?? 0.9);
+    this.drain = options.drain ?? 0.35;
     this.solver.setAmbientBanks(options.banks?.contrast ?? 0.35, options.banks?.wavelength ?? 12);
     const center = options.center ? new THREE.Vector2(options.center.x, 'z' in options.center ? options.center.z : options.center.y) : new THREE.Vector2();
     this.window = new SimulationWindow({ width: this.width, depth: this.depth, resolution, lookAhead: 0, recenterFraction: 0.2 }, center);
@@ -328,6 +333,12 @@ export class GroundMist {
   /** How far wakes swing left and right as movers walk (see the options). */
   setCurl(share: number): void {
     this.solver.setMoverCurl(share);
+  }
+
+  /** How fast mist slides downhill (see the options). */
+  setDrain(metresPerSecond: number): void {
+    this.drain = metresPerSecond;
+    this.fitTerrain();
   }
 
   /** The ambient banks' contrast (0..0.5) and wavelength in metres (see the options). */
@@ -532,6 +543,8 @@ export class GroundMist {
     this.terrainVersion = terrain.version;
     heights.value.z = low;
     heights.value.w = high;
+    // Level ground has nowhere to drain, so it skips the pass.
+    this.solver.setDrain(high - low > 0.05 ? this.drain : 0);
     for (const volume of this.volumes ?? []) {
       volume.scale.y = high - low + this.height;
       volume.position.y = (low + high + this.height) / 2;

@@ -70,14 +70,15 @@ The demo now runs the selected material's solver. Fog retains FluidFire; Sand, S
 ## Mist on real terrain
 
 A host passes `GroundMist` a `TerrainHeight`, built from its height grid by `heightfieldTerrain()`, and the
-drawn mist hugs it. The flow itself still treats the ground as flat.
+mist hugs it and drains downhill. Wind and wakes still blow as if the ground were flat.
 
 - [x] `heightfieldTerrain()`: build the CPU/GPU sampler pair and its bounds from a height grid
 - [x] swap or stream that heightfield without rebuilding the shader (`set()`)
 - [x] fit the marched slab to the heights under the window, and spend the ray's steps near the mist
 - [ ] bake a heightfield from a navmesh or scene geometry, for hosts without a height grid
 - [ ] walkable mask from the same bake: walls and holes block the mist, beyond the current circular obstacles
-- [ ] slope-aware flow: mist drains downhill, pools in hollows and thins on ridges
+- [x] slope-aware flow: mist drains downhill, pools in hollows and thins on ridges
+- [ ] wind that follows the relief: sheltered hollows, faster over ridges
 - [ ] decide how overlapping floors (bridges, stairs) pick a level; one height per X/Z cannot hold both
 
 ## Shared encounter

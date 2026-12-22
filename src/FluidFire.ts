@@ -34,6 +34,7 @@ import {
   vec4,
   viewportLinearDepth,
 } from 'three/tsl';
+import type { TerrainHeight } from './TerrainHeight';
 
 export interface FluidFireOptions {
   resolution?: number;
@@ -59,6 +60,8 @@ export interface FluidFireOptions {
   moverSlots?: number;
   /** Circular static obstacle slots the flow goes around (pillars, trunks). 1..MAX_GROUND_OBSTACLES; default 4. */
   obstacleSlots?: number;
+  /** Ground the mist drains down; without one there is no drain pass. */
+  terrain?: TerrainHeight;
 }
 
 /** Upper bounds for the per-cell unrolled slot lists; above these the shader cost becomes noticeable. */
@@ -298,6 +301,9 @@ export class FluidFire {
   private readonly advectScalar: ComputeNode[][] = [[], []];
   private readonly transportSlash: ComputeNode[] = [];
   private slashDispatches = 0;
+  private readonly drainMist: ComputeNode[] = [];
+  private readonly uDrain = uniform(0);
+  private readonly uPoolLimit = uniform(1.1);
   private slashReady = false;
   private readonly slashDelta = uniform(1/60);
   private readonly updateParticles: ComputeNode[][] = [[], []];
@@ -399,6 +405,7 @@ export class FluidFire {
 
     for (let scalarRead = 0; scalarRead < 2; scalarRead += 1) {
       this.transportSlash[scalarRead] = this.buildSlashTransport(this.scalar[scalarRead]!,this.scalar[1-scalarRead]!);
+      if (options.terrain) this.drainMist[scalarRead] = this.buildDrain(options.terrain, this.scalar[scalarRead]!, this.scalar[1 - scalarRead]!);
       this.scrollScalar[scalarRead] = this.buildFieldScroll(
         this.scalar[scalarRead]!,
         this.scalar[1 - scalarRead]!,
@@ -436,7 +443,7 @@ export class FluidFire {
   }
 
   get dispatchesPerFrame(): number {
-    return Math.max(1, Math.round(this.parameters.pressureIterations)) + (this.visuals ? 8 : 7) + this.slashDispatches;
+    return Math.max(1, Math.round(this.parameters.pressureIterations)) + (this.visuals ? 8 : 7) + this.slashDispatches + (this.draining ? 1 : 0);
   }
 
   /** Internal field access for specialised renderers such as GroundFlowVolume. */
@@ -576,6 +583,19 @@ export class FluidFire {
   setRecovery(sourceSeconds: number, ambientSeconds: number): void {
     this.uSourceRefillRate.value = 1 / Math.max(0.05, sourceSeconds);
     this.uAmbientRelaxRate.value = 1 / Math.max(0.05, ambientSeconds);
+  }
+
+  /**
+   * How fast mist slides down a 45° slope, m/s (0 is off), and the density at which a hollow is full.
+   * Needs the `terrain` option.
+   */
+  setDrain(speed: number, poolLimit = 1.1): void {
+    this.uDrain.value = Math.max(0, speed);
+    this.uPoolLimit.value = Math.max(0.05, poolLimit);
+  }
+
+  private get draining(): boolean {
+    return this.parameters.groundFlow && this.uDrain.value > 0 && this.drainMist.length > 0;
   }
 
   /** Sideways swing of a mover's wake as a share of its speed: 0 is a straight wake, 1 throws wide curls. */
@@ -785,6 +805,11 @@ export class FluidFire {
 
     this.renderer.compute(this.advectScalar[this.scalarIndex]![this.velocityIndex]!);
     this.scalarIndex = 1 - this.scalarIndex;
+
+    if (this.draining) {
+      this.renderer.compute(this.drainMist[this.scalarIndex]!);
+      this.scalarIndex = 1 - this.scalarIndex;
+    }
 
     this.slashDispatches = 0;
     const slashSpeed=this.uGroundSlash.reduce((sum,slash,i)=>sum+(slash.value.w>0?this.uGroundBlastShape[i]!.value.w*(Math.abs(slash.value.x)+Math.abs(slash.value.y)):0),0);
@@ -1247,7 +1272,8 @@ export class FluidFire {
       velocity.mulAssign(exp(this.uGroundDrag.mul(this.uGroundFlow).mul(this.uDelta).negate()));
 
       const lift = scalar.g.mul(this.uBuoyancy).sub(scalar.r.mul(2.2));
-      velocity.y.addAssign(lift.mul(this.uDelta));
+      // Up is +V only in the upright fire field; on the ground it would tug the mist toward -Z.
+      velocity.y.addAssign(lift.mul(this.uDelta).mul(float(1).sub(this.uGroundFlow)));
 
       const sourceBrush = this.sourceBrushSample(fieldUv);
       const fireSource = max(this.emitterMask(fieldUv).mul(0.36), sourceBrush.x);
@@ -1448,9 +1474,50 @@ export class FluidFire {
         advected.assign(vec2(0));
       });
 
-      textureStore(scalarWrite, indexUv, vec4(advected, 0, 1)).toWriteOnly();
+      textureStore(scalarWrite, indexUv, vec4((mix as any)(advected, this.roundToHalf(advected), this.uGroundFlow), 0, 1)).toWriteOnly();
     });
     return kernel().compute(this.resolution * this.resolution).setName(name);
+  }
+
+  /**
+   * The nearest value a half float can hold. A GPU may round down when it stores one, and a transfer
+   * repeated every frame would then lose a few percent of the mist each second.
+   */
+  private roundToHalf(value: TSLNode): TSLNode {
+    const unit = value.max(0.0001).log2().floor().sub(10).exp2();
+    return value.div(unit).add(0.5).floor().mul(unit);
+  }
+
+  /**
+   * Slides mist downhill with conservative transfers between neighbours. Gravity cannot act through
+   * the velocity field: over uniform mist it is a pure gradient, which the pressure projection removes.
+   */
+  private buildDrain(terrain: TerrainHeight, read: THREE.StorageTexture, write: THREE.StorageTexture): ComputeNode {
+    return Fn(() => {
+      const { x, y, indexUv, fieldUv } = this.coordinates();
+      const extent = vec2(this.width, this.height);
+      const heightAt = (at: TSLNode): TSLNode => terrain.node(at.sub(0.5).mul(extent).add(this.uAmbientOrigin));
+      const open = (at: TSLNode): TSLNode => at.x.greaterThan(0).and(at.x.lessThan(1)).and(at.y.greaterThan(0)).and(at.y.lessThan(1))
+        .and(this.groundObstacleMask(at).lessThanEqual(0.5)).select(float(1), float(0));
+      const here = this.texel(read, x, y).rg.toVar();
+      const height = heightAt(fieldUv).toVar();
+      const isOpen = open(fieldUv).toVar();
+      const room = (density: TSLNode): TSLNode => float(1).sub(density.div(this.uPoolLimit)).clamp(0, 1);
+      const result = here.toVar();
+      for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]] as const) {
+        const at = fieldUv.add(vec2(dx / this.resolution, dy / this.resolution));
+        const there = this.texel(read, x, y, dx, dy).rg;
+        const cell = (dx === 0 ? this.height : this.width) / this.resolution;
+        // The share of the upper cell that crosses this side; at most a fifth, so four sides cannot
+        // empty a cell twice. Both cells work out the same number, so nothing is lost between them.
+        const fall = height.sub(heightAt(at)).div(cell).clamp(-1, 1);
+        const share = fall.abs().mul(this.uDrain).mul(this.uDelta).div(cell).min(0.2).mul(isOpen).mul(open(at));
+        const leaves = here.mul(share).mul(room(there.r));
+        const arrives = there.mul(share).mul(room(here.r));
+        result.addAssign(fall.greaterThan(0).select(leaves.negate(), arrives));
+      }
+      textureStore(write, indexUv, vec4(this.roundToHalf(result), 0, 1)).toWriteOnly();
+    })().compute(this.resolution * this.resolution).setName('Mist draining downhill');
   }
 
   /** Move existing mist out of a blade stroke or a walking body with conservative donor-cell
@@ -1475,7 +1542,7 @@ export class FluidFire {
         const incoming=fractions(fieldUv.add(vec2(dx/this.resolution,dy/this.resolution)));
         result.addAssign(this.texel(read,x,y,dx,dy).rg.mul(incoming[channel]));
       }
-      textureStore(write,indexUv,vec4(result,0,1)).toWriteOnly();
+      textureStore(write,indexUv,vec4(this.roundToHalf(result),0,1)).toWriteOnly();
     })().compute(this.resolution*this.resolution).setName('Conservative sword mist displacement');
   }
 

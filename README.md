@@ -57,9 +57,10 @@ const mist = new GroundMist(renderer, { terrain });
 terrain.set(nextGrid);                                  // an edit or a streamed chunk; no shader rebuild
 ```
 
-The mist follows the surface, but its flow is still flat: it does not run downhill yet. Any other
-source of heights works by implementing `TerrainHeight` itself. `mist.html?terrain=hills` shows it, and
-`tools/heightfield-validation.ts` checks the GPU heights against the CPU ones.
+The mist follows the surface and slides downhill, thinning on ridges and pooling in hollows; the
+`drain` option or `mist.setDrain(0.35)` sets how fast (m/s on a 45° slope, 0 is off). Any other source
+of heights works by implementing `TerrainHeight` itself. `mist.html?terrain=hills` shows it, and
+`tools/heightfield-validation.ts` and `tools/drain-validation.ts` check the heights and the flow on the GPU.
 
 ### Drawing the mist yourself
 
