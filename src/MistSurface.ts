@@ -97,7 +97,9 @@ export class MistSurface {
     this.map.name = 'ninja3js mist height';
     this.bake = this.makeBake(mist.densityNode, mist.velocityNode, resolution);
 
-    this.front = new THREE.RenderTarget(1, 1, { format: THREE.RedFormat, type: THREE.FloatType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+    // Half floats: without `float32-filterable`, which most phones lack, three cannot bind a 32-bit target (it asks for
+    // a filterable one) and the whole frame is refused. Good to a centimetre or two at 20 m.
+    this.front = new THREE.RenderTarget(1, 1, { format: THREE.RedFormat, type: THREE.HalfFloatType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
     this.front.texture.name = 'ninja3js mist front';
     this.sheet = new THREE.Mesh(new THREE.PlaneGeometry(mist.width, mist.depth, segments, segments).rotateX(-Math.PI / 2), this.makeSheet());
     this.sheet.frustumCulled = false;

@@ -1,5 +1,6 @@
 import * as THREE from 'three/webgpu';
 import { Fn, cameraFar, cameraNear, cameraPosition, cameraViewMatrix, positionWorld, texture, vec4, viewportLinearDepth } from 'three/tsl';
+import { BendField } from './BendField';
 import { FluidFire, GROUND_VORTEX_COUNT, type FluidBounds } from './FluidFire';
 import { createMistFrame, mistMarch, setMistFrameWindow, type MistFrame } from './MistMarch';
 import type { MistBarrier } from './MistBarrier';
@@ -67,6 +68,8 @@ export interface GroundMistOptions {
    * Its terrain is used in place of `terrain`.
    */
   frame?: MistFrame;
+  /** Also keep a map of how the forces lean and rustle plants, for a grass shader; see BendField (`mist.bend`). */
+  bend?: boolean;
 }
 
 export interface MistEmitOptions {
@@ -165,6 +168,9 @@ export class GroundMist {
   /** The current velocity field (RG cells per second, V = +Z; the air's disturbance, without the wind) as a texture node, re-pointed every update(). */
   readonly velocityNode: ReturnType<typeof texture>;
 
+  /** How plants in the window lean, when built with `bend: true`. */
+  readonly bend: BendField | null;
+  private readonly shoveNode: ReturnType<typeof texture>;
   private readonly volumes: [THREE.Mesh, THREE.Mesh] | null;
   private readonly stamps: Slot[] = Array.from({ length: STAMP_SLOTS }, () => ({ ttl: 0, key: null }));
   private readonly tracks = new Map<string, Track>();
@@ -254,6 +260,8 @@ export class GroundMist {
     const [v0] = this.solver.velocityFields;
     this.densityNode = texture(s0);
     this.velocityNode = texture(v0);
+    this.shoveNode = texture(this.solver.forces.shoveTexture);
+    this.bend = options.bend ? new BendField(renderer, resolution, this.width, this.depth, this.velocityNode, this.shoveNode) : null;
     this.volumes = (options.render ?? true) ? [this.makeVolume(s0), this.makeVolume(s1)] : null;
     this.group.name = 'ninja3js ground mist';
     this.placeGroup();
@@ -301,8 +309,17 @@ export class GroundMist {
   follow(position: THREE.Vector3): void {
     if (!this.scrolling) return;
     const shift = this.window.update(position);
-    if (shift) this.solver.scrollFields(shift.cells);
+    if (shift) {
+      this.solver.scrollFields(shift.cells);
+      this.bend?.scroll(shift.cells);
+    }
     this.placeGroup();
+  }
+
+  /** Something stands on the plants here; call every step while it does, after `follow()`. `weight` is how much of it is on the ground, `from` where it was a step ago. */
+  press(position: THREE.Vector3, radius: number, weight = 1, from = position): void {
+    const c = this.window.getCenter();
+    this.bend?.press(position.x - c.x, position.z - c.y, radius, weight, from.x - c.x, from.z - c.y);
   }
 
   /**
@@ -604,10 +621,12 @@ export class GroundMist {
       this.applyRecovery();
     }
     this.sync();
+    this.bend?.update(step);
   }
 
   dispose(): void {
     this.solver.dispose();
+    this.bend?.dispose();
     this.group.removeFromParent();
     for (const v of this.volumes ?? []) {
       v.geometry.dispose();
@@ -737,6 +756,7 @@ export class GroundMist {
     this.volumes?.forEach((mesh, i) => (mesh.visible = this._visible && i === index));
     this.densityNode.value = this.densityTexture;
     this.velocityNode.value = this.velocityTexture;
+    this.shoveNode.value = this.solver.forces.shoveTexture;
   }
 
   private placeGroup(): void {

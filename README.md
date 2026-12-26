@@ -85,6 +85,24 @@ second. Heights count: a bolt flying above the mist only reaches down as far as 
 swing leaves the mist alone. All forces are gathered in one pass, which is skipped when nothing moves.
 `fog.html?range` shows them (keys 1 to 4), and `tools/force-validation.ts` checks them on the GPU.
 
+
+### Grass that feels the same forces
+
+Built with `bend: true`, a mist also keeps a map of how those forces lean plants over, for your grass shader:
+
+```ts
+const mist = new GroundMist(renderer, { bend: true, render: false }); // no visible mist needed
+mist.press(feet, 0.75, 1, feetLastFrame);  // every frame for whatever stands on the grass
+mist.update(dt);
+
+// Per frame: hand the shader the current map and the ground it covers.
+mapNode.value = mist.bend.texture; centre.value.copy(mist.center);
+```
+
+`RG` is the lean on X/Z (1 is flat; up to 1.8, which stays down longer), `B` how much the plants rustle.
+Slashes, stomps and bullets lay them over, wakes and swirls lean them along, and `mist.bend.recovery` sets how
+many seconds they take to rise.
+
 ### Mist on hills
 
 ```ts
