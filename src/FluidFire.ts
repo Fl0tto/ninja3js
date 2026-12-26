@@ -1136,7 +1136,7 @@ export class FluidFire {
   }
 
   private groundBlastForce(fieldUv: TSLNode, slashOnly = false): TSLNode {
-    const force = vec2(0).toVar('groundBlastForce');
+    const force = vec2(0).toVar();
     for (let index = 0; index < this.blastSlots; index += 1) {
       const shape = this.uGroundBlastShape[index]!;
       const offset = fieldUv.sub(shape.xy);
@@ -1214,7 +1214,7 @@ export class FluidFire {
   }
 
   private groundObstacleMask(fieldUv: TSLNode, includeRoom = true): TSLNode {
-    const mask = float(0).toVar('groundObstacleMask');
+    const mask = float(0).toVar();
     for (let index = 0; index < this.obstacleSlots; index += 1) {
       const shape = this.uGroundObstacleShape[index]!;
       const influence = smoothstep(shape.z, shape.z.mul(0.78), distance(fieldUv, shape.xy)).mul(shape.w);

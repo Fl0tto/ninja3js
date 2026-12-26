@@ -155,7 +155,8 @@ export class GroundMist {
   readonly window: SimulationWindow;
   readonly width: number;
   readonly depth: number;
-  readonly height: number;
+  /** Mist ceiling above the terrain, metres; see `setHeight`. */
+  height: number;
   readonly baseHeight: number;
   /** The march's live uniforms: a host compositing the mist itself reads them (see MistMarch). */
   readonly frame: MistFrame;
@@ -399,6 +400,13 @@ export class GroundMist {
   /** How fast `MistSurface`'s noise layers slide over each other without any wind: 1 is about 0.15 m/s, 0 holds them still. */
   setPace(pace: number): void {
     this.pace = Math.max(0, pace);
+  }
+
+  /** The mist's ceiling above the terrain, metres. */
+  setHeight(metres: number): void {
+    this.height = Math.max(0.05, metres);
+    this.frame.heights.value.y = this.height;
+    this.fitTerrain();
   }
 
   /** How fast mist slides downhill (see the options). */
