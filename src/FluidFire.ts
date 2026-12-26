@@ -1,4 +1,6 @@
 ﻿import * as THREE from 'three/webgpu';
+import { sampleField } from './MistMarch';
+import { mistRollTexture, turned } from './MistNoise';
 import { slashDistanceNode } from './SlashShape';
 import {
   Fn,
@@ -37,6 +39,10 @@ import {
 import { ForceField } from './ForceField';
 import type { MistBarrier } from './MistBarrier';
 import type { TerrainHeight } from './TerrainHeight';
+
+/** The banks' noise measured over a large area: its mean, and what brings its spread to a sine's. */
+const BANK_MEAN = 0.45;
+const BANK_GAIN = 3.5;
 
 export interface FluidFireOptions {
   resolution?: number;
@@ -1241,12 +1247,21 @@ export class FluidFire {
   /** The ambient mist at a field position: the world-anchored banks the wind carries (the drift). */
   private ambientAt(fieldUv: TSLNode): TSLNode {
     const world: TSLNode = fieldUv.sub(0.5).mul(vec2(this.width, this.height)).add(this.uAmbientOrigin).sub(this.uAmbientDrift);
-    const k: TSLNode = float(6.2832).div(this.uAmbientWavelength);
-    const bank = world.x.mul(k.mul(0.9)).add(world.y.mul(k.mul(0.5))).add(this.uTime.mul(0.21)).sin()
-      .mul(world.y.mul(k.mul(1.1)).sub(world.x.mul(k.mul(0.35))).sub(this.uTime.mul(0.17)).sin());
-    const detail = world.x.mul(k.mul(2.3)).sub(world.y.mul(k.mul(1.7))).add(this.uTime.mul(0.3)).sin()
-      .mul(world.y.mul(k.mul(2.9)).add(world.x.mul(k.mul(1.3))).sin());
-    const ripple = bank.mul(0.75).add(detail.mul(0.25)).mul(this.uAmbientContrast).add(float(1).sub(this.uAmbientContrast));
+    // Three sizes of one tileable noise, turned against each other and at scales with no common multiple, so
+    // the sum never lines up with itself; two broader ones bend them, which breaks up the lattice they share.
+    const layer = (at: TSLNode, angle: number, size: number, slide: [number, number], shift: [number, number]): TSLNode =>
+      sampleField(mistRollTexture(), turned(at.add(vec2(...slide).mul(this.uTime)), angle).div(this.uAmbientWavelength.mul(size)).add(vec2(...shift))).r;
+    const bend = vec2(layer(world, 0.9, 2.96, [0.09, 0.05], [0.13, 0.71]), layer(world, 2.3, 2.48, [-0.06, 0.08], [0.57, 0.29])).sub(0.5);
+    const bent = world.add(bend.mul(this.uAmbientWavelength.mul(0.64)));
+    // The largest is two different cuts, and a still broader one picks which shows where.
+    const pick = smoothstep(0.36, 0.64, layer(world, 4.1, 3.44, [-0.04, -0.06], [0.41, 0.93]));
+    const large = mix(layer(bent, 0.45, 1.816, [0.16, 0.07], [0, 0]), layer(bent, 5.2, 1.496, [0.07, 0.14], [0.47, 0.11]), pick);
+    const banks = large.mul(0.56)
+      .add(layer(bent, 1.83, 1.128, [-0.11, 0.17], [0.31, 0.77]).mul(0.29))
+      .add(layer(world, 3.05, 0.664, [0.05, -0.21], [0.63, 0.17]).mul(0.15));
+    // Around 0, about as strong as a sine.
+    const bank = banks.sub(BANK_MEAN).mul(BANK_GAIN).clamp(-1, 1);
+    const ripple = bank.mul(this.uAmbientContrast).add(float(1).sub(this.uAmbientContrast));
     const density: TSLNode = this.uAmbientDensity.mul(ripple).mul(this.uGroundFlow);
     return vec2(density, ripple);
   }

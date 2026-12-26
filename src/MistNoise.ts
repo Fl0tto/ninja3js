@@ -1,4 +1,14 @@
 import * as THREE from 'three/webgpu';
+import { vec2 } from 'three/tsl';
+
+type TSLNode = any;
+
+/** A ground position turned by a fixed angle: layers of a tiling noise turned against each other hide its repeats. */
+export function turned(at: TSLNode, radians: number): TSLNode {
+  const c = Math.cos(radians);
+  const s = Math.sin(radians);
+  return vec2(at.x.mul(c).sub(at.y.mul(s)), at.x.mul(s).add(at.y.mul(c)));
+}
 
 const BILLOW_SIZE = 128;
 const WISP_SIZE = 40;

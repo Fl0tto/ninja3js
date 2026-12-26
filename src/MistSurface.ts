@@ -6,7 +6,7 @@ import {
 } from 'three/tsl';
 import type { GroundMist } from './GroundMist';
 import { mistWindowUv, sampleField, type MistFrame, type MistUniform } from './MistMarch';
-import { mistBillowTexture, mistRollTexture, mistWispTexture } from './MistNoise';
+import { mistBillowTexture, mistRollTexture, mistWispTexture, turned } from './MistNoise';
 
 type TSLNode = any;
 
@@ -209,7 +209,8 @@ export class MistSurface {
     const height = point.y.sub(frame.heights.z).sub(here.a).sub(frame.heights.x);
     const below = here.r.sub(height).toVar();
     const carried = point.xz.sub(frame.drift);
-    const wispAt = vec3(carried.x, height.mul(1.3), carried.y).mul(float(0.65).div(frame.billowSize)).sub(vec3(0.011, 0.016, -0.008).mul(frame.churn));
+    const frayed = turned(carried, 0.57);
+    const wispAt = vec3(frayed.x, height.mul(1.3), frayed.y).mul(float(0.65).div(frame.billowSize)).sub(vec3(0.011, 0.016, -0.008).mul(frame.churn));
     const wisp = (texture3D(mistWispTexture(), wispAt) as TSLNode).level(float(0)).r;
     const torn = below.sub(float(1).sub(wisp).mul(frame.wisps).mul(0.12));
     const thin = mix(float(1), smoothstep(0, 0.55, here.g).mul(0.9).add(0.1), this.haze);
@@ -331,12 +332,15 @@ export class MistSurface {
       const layer = (offset: number): TSLNode => {
         const p = phase.add(offset).fract();
         const xz = anchored.sub(flow.mul(p.sub(0.5)).mul(this.flowTime));
-        const turned = vec2(xz.x.mul(0.8).sub(xz.y.mul(0.6)), xz.x.mul(0.6).add(xz.y.mul(0.8)));
-        // Three sizes sliding past each other, metres per second at pace 1: that alone keeps still air alive.
-        const slide = (x: number, z: number): TSLNode => vec2(x, z).mul(frame.churn);
-        const wide = sampleField(mistRollTexture(), (vec2(xz.y, xz.x) as TSLNode).sub(slide(0.17, 0.08)).mul(scale.mul(0.37))).r;
-        const roll = sampleField(mistRollTexture(), xz.sub(slide(-0.07, 0.13)).mul(scale)).r;
-        const puff = sampleField(mistBillowTexture(), turned.sub(slide(0.1, -0.12)).mul(scale.mul(1.7))).r;
+        // Sizes sliding past each other, metres per second at pace 1: that alone keeps still air alive. Each is
+        // turned its own way and none is a multiple of another, or the tiles would show as a grid.
+        const slide = (x: number, z: number): TSLNode => xz.sub(vec2(x, z).mul(frame.churn));
+        const noise = (map: THREE.Texture, at: TSLNode, angle: number, size: number, shift = 0): TSLNode => sampleField(map, turned(at, angle).mul(scale.mul(size)).add(shift)).r;
+        const wide = noise(mistRollTexture(), slide(0.17, 0.08), 1.21, 0.31);
+        // The middle size is two different cuts of the noise, and a broader one picks which shows where.
+        const pick = smoothstep(0.38, 0.62, noise(mistRollTexture(), slide(0.03, -0.05), 2.05, 0.43, 0.2));
+        const roll = mix(noise(mistRollTexture(), slide(-0.07, 0.13), 0.38, 1), noise(mistRollTexture(), slide(-0.12, 0.06), 2.52, 0.77, 0.37), pick);
+        const puff = noise(mistBillowTexture(), slide(0.1, -0.12), 0.92, 1.63);
         return mix(mix(roll, puff, this.puffiness), wide, this.swell).mul(float(1).sub(p.mul(2).sub(1).abs()));
       };
       const detail = layer(0).add(layer(0.5)).toVar();
