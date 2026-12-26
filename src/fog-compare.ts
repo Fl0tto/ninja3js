@@ -1,12 +1,14 @@
 /**
  * One third-person scene, two ways to draw the same fluid: the ray-marched volume and the
  * displaced surface. M or a tap switches, C cycles the camera (behind, low, inside the mist).
+ * 1 to 4 cut, shoot, burst and spin; until then the actions take turns (`?act=cut|shoot|spin|burst|none` keeps to one).
+ * `?range` gives them thick, even mist and a hero who stands still.
  * `?mode=surface|volume` and `?camera=behind|low|inside` pick the first ones, `?terrain=hills` puts
  * it on a heightfield, and `?hold` stops the loop so a script can step it (`__fog.advance`, `__fog.draw`).
  */
 import * as THREE from 'three/webgpu';
 import { instanceIndex, mix, mx_fractal_noise_float, mx_noise_float, positionWorld, smoothstep, uv, vec3 } from 'three/tsl';
-import { GroundMist, MistSurface, heightfieldTerrain } from './index';
+import { GroundMist, MistSurface, heightfieldTerrain, type MistTouch } from './index';
 
 const query = new URLSearchParams(location.search);
 const canvas = document.querySelector<HTMLCanvasElement>('#stage')!;
@@ -70,12 +72,19 @@ part(new THREE.CylinderGeometry(0.2, 0.32, 0.72, 16), '#b0472f', 0, 0.92);
 part(new THREE.SphereGeometry(0.21, 20, 14), '#d9a77c', 0, 1.47);
 part(new THREE.SphereGeometry(0.225, 20, 14, 0, Math.PI * 2, 0, 1.7), '#3b2a22', 0, 1.5);
 scene.add(hero);
+/** The sword is a real pose in the world, hilt and tip, and that pose is all the mist gets to know. */
+const sword = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.02, 1).translate(0, 0, 0.5), new THREE.MeshStandardNodeMaterial({ color: '#dfe8f2', roughness: 0.3, metalness: 0.6 }));
+scene.add(sword);
+const hilt = new THREE.Vector3();
+const tip = new THREE.Vector3();
 const lantern = new THREE.Mesh(new THREE.SphereGeometry(0.07, 16, 12), new THREE.MeshBasicNodeMaterial({ color: '#dff4ff' }));
 scene.add(lantern);
 
 const mist = new GroundMist(renderer, { width: 26, depth: 26, height: 0.85, resolution: 192, center: new THREE.Vector2(0, 6), terrain });
-mist.setAmbient(0.92);
-mist.setBanks(0.5, 9);
+// `?range` is a firing range: thick, even mist and a hero who stands still, to judge the forces by.
+const range = query.has('range');
+mist.setAmbient(range ? 1 : 0.92);
+mist.setBanks(range ? 0.12 : 0.5, 9);
 mist.setLook({ billowSize: 2.8 });
 mist.setLighting('#8b9cb8', '#ffe2c2', sun.position.clone().negate());
 mist.setWind(new THREE.Vector3(0.3, 0, -0.1));
@@ -109,33 +118,115 @@ const show = (next: typeof mode): void => {
   mode = next;
   mist.visible = mode === 'volume';
   surface.visible = mode === 'surface';
-  hud.textContent = `${mode === 'surface' ? 'Displaced surface' : 'Ray-marched volume (0.8.0)'} · M or tap: switch · C: camera`;
+  hud.textContent = `${mode === 'surface' ? 'Displaced surface' : 'Ray-marched volume (0.8.0)'} · M or tap: switch · C: camera · 1–4: cut, shoot, burst, spin`;
 };
 show(mode);
 addEventListener('keydown', (e) => { if (e.key.toLowerCase() === 'm') show(mode === 'surface' ? 'volume' : 'surface'); });
 addEventListener('keydown', (e) => { if (e.key.toLowerCase() === 'c') view = views[(views.indexOf(view) + 1) % views.length]!; });
+addEventListener('keydown', (e) => { const a = ACTIONS[Number(e.key) - 1]; if (a) { act(a); nextAction = Infinity; } });
 addEventListener('pointerdown', () => show(mode === 'surface' ? 'volume' : 'surface'));
 
+type Action = 'cut' | 'shoot' | 'spin' | 'burst';
+const ACTIONS: Action[] = ['cut', 'shoot', 'burst', 'spin'];
+/** What each thing does to the mist. A game would keep these beside its weapons and skills. */
+const EDGE: MistTouch = { radius: 0.3, push: 0.22, part: 0.18, stir: 0.45, clear: 0.5, ragged: 0.9 };
+const BULLET: MistTouch = { radius: 0.5, push: 0.1, part: 0.32, stir: 0.3, clear: 0.2, ragged: 0.6 };
+const BURST: MistTouch = { radius: 2.6, part: 1.3, clear: 0.35, ragged: 0.7 };
+
 let t = 0;
-let nextSlash = 4;
+let nextAction = 2.6;
+let turn = 0;
+/** The running swing: seconds since it began, its length, and the blade's directions relative to the facing. */
+let stroke: { age: number; length: number; from: number; to: number; yaw: number } | null = null;
+const bullets = Array.from({ length: 6 }, (_, i) => {
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.09, 16, 12), new THREE.MeshBasicNodeMaterial({ color: '#fff2d8' }));
+  const glow = new THREE.Sprite(boltGlow());
+  glow.scale.setScalar(0.9);
+  glow.renderOrder = 6;
+  mesh.add(glow);
+  mesh.visible = false;
+  scene.add(mesh);
+  return { key: `bullet${i}`, mesh, velocity: new THREE.Vector3(), life: 0 };
+});
+function boltGlow(): THREE.SpriteNodeMaterial {
+  const material = new THREE.SpriteNodeMaterial({ color: '#ffb35c', transparent: true, depthWrite: false, blending: THREE.AdditiveBlending });
+  material.opacityNode = fade.mul(fade).mul(0.8).mul(surface.veil()) as any;
+  return material;
+}
+let volley = 0;
+let nextShot = 0;
+
+function act(action: Action): void {
+  const yaw = hero.rotation.y;
+  if (action === 'cut') stroke = { age: 0, length: 0.2, from: -1.5, to: 1.3, yaw };
+  else if (action === 'spin') stroke = { age: 0, length: 0.5, from: -0.6, to: Math.PI * 2 - 0.2, yaw };
+  else if (action === 'shoot') volley = 3;
+  else mist.force({ ...BURST, from: hero.position.clone().setY(hero.position.y + 0.3) });
+}
+
+/** Moves the sword and the bullets, and tells the mist where they are. */
+function fight(dt: number): void {
+  const yaw = stroke?.yaw ?? hero.rotation.y;
+  const share = stroke ? Math.min(stroke.age / stroke.length, 1) : 0;
+  const eased = share * share * (3 - 2 * share);
+  // At rest the sword is held up at the right shoulder; a swing dips to knee height in the middle.
+  const angle = yaw + (stroke ? THREE.MathUtils.lerp(stroke.from, stroke.to, eased) : -1.5);
+  const dip = stroke ? 1.05 - 0.75 * Math.sin(Math.PI * Math.min(share * 1.15, 1)) : 1.05;
+  const { x, y, z } = hero.position;
+  hilt.set(x + Math.sin(angle) * 0.45, y + dip, z + Math.cos(angle) * 0.45);
+  const reach = stroke ? 1.75 : 0.8;
+  tip.set(x + Math.sin(angle) * reach, y + (stroke ? dip - 0.1 : 2.05), z + Math.cos(angle) * reach);
+  sword.position.copy(hilt);
+  sword.lookAt(tip);
+  sword.scale.z = hilt.distanceTo(tip);
+  if (stroke) {
+    mist.blade('sword', hilt, tip, EDGE);
+    stroke.age += dt;
+    if (stroke.age > stroke.length + 0.12) { stroke = null; mist.endTrack('sword'); }
+  }
+
+  nextShot -= dt;
+  if (volley > 0 && nextShot <= 0) {
+    const bullet = bullets.find((b) => b.life <= 0);
+    if (bullet) {
+      const spread = hero.rotation.y + (volley - 2) * 0.22;
+      bullet.velocity.set(Math.sin(spread) * 15, 0, Math.cos(spread) * 15);
+      bullet.mesh.position.set(x + Math.sin(spread) * 0.5, y + 0.62, z + Math.cos(spread) * 0.5);
+      bullet.life = 0.8;
+      bullet.mesh.visible = true;
+    }
+    volley -= 1;
+    nextShot = 0.14;
+  }
+  for (const bullet of bullets) {
+    if (bullet.life <= 0) continue;
+    mist.trail(bullet.key, bullet.mesh.position, BULLET);
+    bullet.life -= dt;
+    bullet.mesh.position.addScaledVector(bullet.velocity, dt);
+    bullet.mesh.position.y = terrain.sample(bullet.mesh.position.x, bullet.mesh.position.z) + 0.62;
+    if (bullet.life <= 0) { bullet.mesh.visible = false; mist.endTrack(bullet.key); }
+  }
+}
+
 const velocity = new THREE.Vector3();
 const before = new THREE.Vector3();
 const path = (time: number, out: THREE.Vector3): THREE.Vector3 => out.set(Math.sin(time * 0.62) * 2.4, 0, 2.6 - Math.cos(time * 0.31) * 3.4);
 path(0, before);
 function advance(dt: number): void {
   t += dt;
-  path(t, hero.position);
+  path(range ? 0 : t, hero.position);
   velocity.subVectors(hero.position, before).divideScalar(dt);
   before.copy(hero.position);
-  hero.rotation.y = Math.atan2(velocity.x, velocity.z);
-  legs.forEach((leg, i) => { leg.rotation.x = Math.sin(t * 9 + i * Math.PI) * 0.45; });
+  if (velocity.lengthSq() > 1e-6) hero.rotation.y = Math.atan2(velocity.x, velocity.z);
+  legs.forEach((leg, i) => { leg.rotation.x = range ? 0 : Math.sin(t * 9 + i * Math.PI) * 0.45; });
   mist.mover('hero', hero.position, velocity, 0.6);
-  if (t > nextSlash) {
-    nextSlash = t + 4;
-    const yaw = hero.rotation.y;
-    mist.slash(hero.position.clone().add(new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw)).multiplyScalar(0.9)), yaw, 1.5, 0.5, 8, 0.22);
-  }
   hero.position.y = terrain.sample(hero.position.x, hero.position.z);
+  if (t > nextAction) {
+    nextAction = t + 1.8;
+    const only = query.get('act');
+    if (only !== 'none') act(ACTIONS.find((a) => a === only) ?? ACTIONS[turn++ % ACTIONS.length]!);
+  }
+  fight(dt);
   lantern.position.set(hero.position.x + 0.9 + Math.sin(t * 1.7) * 0.15, hero.position.y + 1.15 + Math.sin(t * 2.3) * 0.12, hero.position.z + 0.5);
   aura.position.copy(lantern.position);
   for (let i = 0; i < SPARKS; i++) {
@@ -171,4 +262,4 @@ if (!query.has('hold')) {
     draw();
   });
 }
-(window as any).__fog = { mist, surface, renderer, camera, hero, advance, draw, show, look: (v: View) => { view = v; }, time: () => t };
+(window as any).__fog = { mist, surface, renderer, camera, hero, advance, draw, show, act, look: (v: View) => { view = v; }, time: () => t };

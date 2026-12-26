@@ -34,6 +34,7 @@ import {
   vec4,
   viewportLinearDepth,
 } from 'three/tsl';
+import { ForceField } from './ForceField';
 import type { TerrainHeight } from './TerrainHeight';
 
 export interface FluidFireOptions {
@@ -60,6 +61,8 @@ export interface FluidFireOptions {
   moverSlots?: number;
   /** Circular static obstacle slots the flow goes around (pillars, trunks). 1..MAX_GROUND_OBSTACLES; default 4. */
   obstacleSlots?: number;
+  /** Fixed outward and slash pushes (setGroundBlast, setGroundSlash); 0 leaves them out of the shaders. Default 5. */
+  blastSlots?: number;
   /** Ground the mist drains down; without one there is no drain pass. */
   terrain?: TerrainHeight;
 }
@@ -151,6 +154,9 @@ export class FluidFire {
   readonly visuals: boolean;
   readonly moverSlots: number;
   readonly obstacleSlots: number;
+  /** Moving forces (bullets, blades, skills); see ForceField. */
+  readonly forces: ForceField;
+  private readonly blastSlots: number;
   readonly group = new THREE.Group();
 
   readonly parameters: FluidFireParameters = {
@@ -299,8 +305,9 @@ export class FluidFire {
   private readonly jacobi: ComputeNode[] = [];
   private readonly project: ComputeNode[][] = [[], []];
   private readonly advectScalar: ComputeNode[][] = [[], []];
-  private readonly transportSlash: ComputeNode[] = [];
+  private readonly transportSlash: ComputeNode[][] = [[], []];
   private slashDispatches = 0;
+  private forceDispatches = 0;
   private readonly drainMist: ComputeNode[] = [];
   private readonly uDrain = uniform(0);
   private readonly uPoolLimit = uniform(1.1);
@@ -337,6 +344,8 @@ export class FluidFire {
     this.uGroundMoverSway = Array.from({ length: this.moverSlots }, () => uniform(new THREE.Vector2()));
     this.moverPhase = Array.from({ length: this.moverSlots }, (_, i) => i * 2.4);
     this.uGroundObstacleShape = Array.from({ length: this.obstacleSlots }, () => uniform(new THREE.Vector4(0.5, 0.5, 0.01, 0)));
+    this.blastSlots = THREE.MathUtils.clamp(Math.round(options.blastSlots ?? GROUND_BLAST_COUNT), 0, GROUND_BLAST_COUNT);
+    this.forces = new ForceField(renderer, this.resolution, this.width, this.height);
     if (options.bounds) this.setBounds(options.bounds);
 
     this.positionAge = instancedArray(this.particleCount, 'vec4');
@@ -404,7 +413,7 @@ export class FluidFire {
     }
 
     for (let scalarRead = 0; scalarRead < 2; scalarRead += 1) {
-      this.transportSlash[scalarRead] = this.buildSlashTransport(this.scalar[scalarRead]!,this.scalar[1-scalarRead]!);
+      for (const shove of [0, 1] as const) this.transportSlash[scalarRead]![shove] = this.buildSlashTransport(this.scalar[scalarRead]!,this.scalar[1-scalarRead]!,this.forces.shoveTextures[shove]);
       if (options.terrain) this.drainMist[scalarRead] = this.buildDrain(options.terrain, this.scalar[scalarRead]!, this.scalar[1 - scalarRead]!);
       this.scrollScalar[scalarRead] = this.buildFieldScroll(
         this.scalar[scalarRead]!,
@@ -443,7 +452,7 @@ export class FluidFire {
   }
 
   get dispatchesPerFrame(): number {
-    return Math.max(1, Math.round(this.parameters.pressureIterations)) + (this.visuals ? 8 : 7) + this.slashDispatches + (this.draining ? 1 : 0);
+    return Math.max(1, Math.round(this.parameters.pressureIterations)) + (this.visuals ? 8 : 7) + this.slashDispatches + this.forceDispatches + (this.draining ? 1 : 0);
   }
 
   /** Internal field access for specialised renderers such as GroundFlowVolume. */
@@ -562,6 +571,7 @@ export class FluidFire {
   /** World X/Z of the field's centre, so the ambient banks stay put when the window scrolls. */
   setAmbientAnchor(worldCenter: THREE.Vector2): void {
     this.uAmbientOrigin.value.copy(worldCenter);
+    this.forces.setOrigin(worldCenter.x, worldCenter.y);
   }
 
   /** How far (world metres) the wind has carried the ambient banks; the host integrates its wind. */
@@ -781,6 +791,7 @@ export class FluidFire {
 
     this.swayMovers(dt);
 
+    this.forceDispatches = this.parameters.groundFlow ? this.forces.update(dt, this.pendingScrollCells) : 0;
     this.applyPendingFieldScroll();
 
     this.renderer.compute(this.updateSources);
@@ -815,14 +826,14 @@ export class FluidFire {
     const slashSpeed=this.uGroundSlash.reduce((sum,slash,i)=>sum+(slash.value.w>0?this.uGroundBlastShape[i]!.value.w*(Math.abs(slash.value.x)+Math.abs(slash.value.y)):0),0);
     // Movers part the mist through the same transport; the fastest one sets the substep count.
     const moverSpeed=this.uGroundMoverShape.reduce((best,shape,i)=>Math.max(best,shape.value.w>0?this.uGroundMoverVelocity[i]!.value.length()*this.uMoverPush.value:0),0);
-    const displacement=Math.max(slashSpeed,moverSpeed);
+    const displacement=Math.max(slashSpeed,moverSpeed,this.forces.peak);
     if(this.parameters.groundFlow && (displacement>0 || !this.slashReady)) {
       // Compile both directions during startup, so the first swing does not stall.
       // Substep larger grid-space velocities instead of slowing cuts at higher resolution.
       this.slashDispatches=displacement>0?Math.min(12,Math.max(1,Math.ceil(displacement*dt/0.8))):2;
       this.slashDelta.value=dt/this.slashDispatches;
       for(let pass=0;pass<this.slashDispatches;pass++) {
-        this.renderer.compute(this.transportSlash[this.scalarIndex]!);
+        this.renderer.compute(this.transportSlash[this.scalarIndex]![this.forces.shoveIndex]!);
         this.scalarIndex = 1 - this.scalarIndex;
       }
       this.slashReady=true;
@@ -857,6 +868,7 @@ export class FluidFire {
       buffer.value.dispose();
     }
     this.particleAtlas.dispose();
+    this.forces.dispose();
 
     this.group.traverse((object) => {
       const mesh = object as THREE.Mesh;
@@ -1120,7 +1132,7 @@ export class FluidFire {
 
   private groundBlastForce(fieldUv: TSLNode, slashOnly = false): TSLNode {
     const force = vec2(0).toVar('groundBlastForce');
-    for (let index = 0; index < GROUND_BLAST_COUNT; index += 1) {
+    for (let index = 0; index < this.blastSlots; index += 1) {
       const shape = this.uGroundBlastShape[index]!;
       const offset = fieldUv.sub(shape.xy);
       const slash = this.uGroundSlash[index]!;
@@ -1288,6 +1300,9 @@ export class FluidFire {
       velocity.assign(mix(velocity, sourceVelocity, sourceBlend));
       // Ambient source relaxation must not overwrite the current swing impulse.
       velocity.addAssign(this.groundBlastForce(fieldUv).mul(this.uGroundFlow).mul(this.uDelta));
+      // A passing force leaves its own motion in the air, relative to the wind like a mover's wake.
+      const forced = this.texel(this.forces.air, x, y).toVar();
+      velocity.assign(mix(velocity, forced.xy.div(forced.z.max(0.001)).sub(wind), forced.z.mul(this.uGroundFlow)));
 
       const pointerDistance = distance(fieldUv, this.uPointerUv);
       const pointerMask = smoothstep(this.uInjectionRadius.mul(1.7), float(0), pointerDistance)
@@ -1447,6 +1462,7 @@ export class FluidFire {
       // Only mist above the ambient dissipates; the blanket itself is held by the ambient alone.
       advected.x.subAssign(max(advected.x.sub(ambient), 0).mul(float(1).sub(densityRetention)));
       advected.y.mulAssign(temperatureRetention);
+      advected.x.mulAssign(float(1).sub(this.texel(this.forces.air, x, y).w.mul(this.uGroundFlow)));
 
       const sourceBrush = this.sourceBrushSample(fieldUv);
       const fireSource = max(this.emitterMask(fieldUv).mul(0.3), sourceBrush.x);
@@ -1523,14 +1539,16 @@ export class FluidFire {
   /** Move existing mist out of a blade stroke or a walking body with conservative donor-cell
    * transfers. A divergence-free velocity alone cannot carve a gap through uniform density.
    * No density is deleted; each outgoing amount is gathered by its neighbour. */
-  private buildSlashTransport(read:THREE.StorageTexture,write:THREE.StorageTexture):ComputeNode {
+  private buildSlashTransport(read:THREE.StorageTexture,write:THREE.StorageTexture,shove:THREE.StorageTexture):ComputeNode {
     return Fn(()=>{
       const {x,y,indexUv,fieldUv}=this.coordinates();
       const open=(at:TSLNode):TSLNode=>at.x.greaterThan(0).and(at.x.lessThan(1)).and(at.y.greaterThan(0)).and(at.y.lessThan(1))
         .and(this.groundObstacleMask(at).lessThanEqual(0.5)).select(float(1),float(0));
-      const fractions=(at:TSLNode):TSLNode=>{
+      const fractions=(at:TSLNode,dx=0,dy=0):TSLNode=>{
         const velocity=this.groundBlastForce(at,true).add(this.groundMoverPush(at)).toVar();
-        const transfer=vec4(velocity.x.max(0),velocity.x.negate().max(0),velocity.y.max(0),velocity.y.negate().max(0))
+        const forward=this.texel(shove,x,y,dx,dy).xy;
+        const behind=vec2(this.texel(shove,x,y,dx-1,dy).x,this.texel(shove,x,y,dx,dy-1).y);
+        const transfer=vec4(velocity.x.max(0).add(forward.x.max(0)),velocity.x.negate().max(0).add(behind.x.negate().max(0)),velocity.y.max(0).add(forward.y.max(0)),velocity.y.negate().max(0).add(behind.y.negate().max(0)))
           .mul(this.slashDelta).mul(open(at))
           .mul(vec4(open(at.add(vec2(1/this.resolution,0))),open(at.sub(vec2(1/this.resolution,0))),open(at.add(vec2(0,1/this.resolution))),open(at.sub(vec2(0,1/this.resolution))))).toVar();
         return transfer.div(transfer.x.add(transfer.y).add(transfer.z).add(transfer.w).div(0.8).max(1));
@@ -1539,7 +1557,7 @@ export class FluidFire {
       const remaining=float(1).sub(outgoing.x.add(outgoing.y).add(outgoing.z).add(outgoing.w));
       const result=this.texel(read,x,y).rg.mul(remaining).toVar();
       for(const [dx,dy,channel] of [[-1,0,'x'],[1,0,'y'],[0,-1,'z'],[0,1,'w']] as const) {
-        const incoming=fractions(fieldUv.add(vec2(dx/this.resolution,dy/this.resolution)));
+        const incoming=fractions(fieldUv.add(vec2(dx/this.resolution,dy/this.resolution)),dx,dy);
         result.addAssign(this.texel(read,x,y,dx,dy).rg.mul(incoming[channel]));
       }
       textureStore(write,indexUv,vec4(this.roundToHalf(result),0,1)).toWriteOnly();

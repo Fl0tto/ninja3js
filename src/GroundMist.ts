@@ -75,10 +75,64 @@ export interface MistEmitOptions {
   duration?: number;
 }
 
+/**
+ * What a force does to the mist it touches. Distances are how far the mist ends up moved, so a force
+ * looks the same at any frame rate.
+ */
+export interface MistTouch {
+  /** Reach around the path, metres. Mist further below or above than this is not touched. */
+  radius: number;
+  /** Metres the mist is carried along with the motion. */
+  push?: number;
+  /** Metres the mist is moved out of the way: to both sides of a path, outward from a point, toward the tip of a blade. */
+  part?: number;
+  /** Share of the thing's own speed the air takes on (0..1): what makes the mist curl behind it. */
+  stir?: number;
+  /** Speed at which the air circles the path or point, m/s; negative turns the other way. */
+  swirl?: number;
+  /** Share of the mist scattered into thin air (0..1); it returns at the ambient's pace. */
+  clear?: number;
+  /** How torn the edge is: 0 is smooth, 1 ragged. Default 0.6. */
+  ragged?: number;
+}
+
+/** One force for one step: a point, or a line from `from` to `to`. */
+export interface MistForce extends MistTouch {
+  from: THREE.Vector3;
+  to?: THREE.Vector3;
+  /** Where `push` and `stir` point, and for `stir` how fast (m/s). */
+  velocity?: THREE.Vector3;
+}
+
+/** A blade swung round a point without the host tracking it. Angles in radians, +Z at 0 and +X at π/2. */
+export interface MistSwing extends MistTouch {
+  /** Read every step, so a live vector makes the swing follow its owner. Its height is the ground the owner stands on. */
+  center: THREE.Vector3;
+  /** Direction of the blade at the start and at the end; the swing goes the way the numbers do. */
+  from: number;
+  to: number;
+  /** Distance from the centre to the tip, and to where the blade begins (default a third of it). */
+  reach: number;
+  inner?: number;
+  /** Height of the blade above `center`, or at the start and the end of the swing. Default 0.4. */
+  height?: number | readonly [number, number];
+  /** Seconds from start to end; default 0.18. */
+  duration?: number;
+}
+
+type Track = { kind: 'trail' | 'blade'; points: THREE.Vector3[]; before: THREE.Vector3[]; touch: MistTouch; since: number; idle: number; moved: boolean };
+type Swing = MistSwing & { age: number };
+
+/** A track not reported for this long has ended. */
+const TRACK_TIMEOUT = 0.25;
+/** A longer jump between two reports is a teleport, not a motion. */
+const TRACK_JUMP = 8;
+/** Fastest air a force leaves behind, m/s. */
+const STIR_LIMIT = 9;
+
 type Slot = { ttl: number; key: string | null };
 
 const STAMP_SLOTS = 8;
-const BLAST_SLOTS = 5;
 /** A blanket raised from nothing rolls in at this pace (seconds) for this long, however slowly cuts heal. */
 const FILL_RATE = 0.5;
 const FILL_TIME = 2;
@@ -109,7 +163,8 @@ export class GroundMist {
 
   private readonly volumes: [THREE.Mesh, THREE.Mesh] | null;
   private readonly stamps: Slot[] = Array.from({ length: STAMP_SLOTS }, () => ({ ttl: 0, key: null }));
-  private readonly blasts: Slot[] = Array.from({ length: BLAST_SLOTS }, () => ({ ttl: 0, key: null }));
+  private readonly tracks = new Map<string, Track>();
+  private readonly swings = new Set<Swing>();
   private readonly vortices: Slot[] = Array.from({ length: GROUND_VORTEX_COUNT }, () => ({ ttl: 0, key: null }));
   private readonly movers = new Map<string, number>();
   private readonly obstacles = new Map<string, number>();
@@ -153,6 +208,7 @@ export class GroundMist {
       bounds: options.bounds,
       moverSlots: options.movers,
       obstacleSlots: options.obstacles,
+      blastSlots: 0,
       terrain: options.frame?.terrain ?? options.terrain,
     });
     const p = this.solver.parameters;
@@ -373,26 +429,57 @@ export class GroundMist {
     this.solver.clearGroundStamp(slot);
   }
 
-  /** A short outward shove that displaces mist without adding any. */
-  blast(position: THREE.Vector3, radius: number, outwardSpeed: number, duration = 0.25): number {
-    const slot = this.allocate(this.blasts, null);
-    this.blasts[slot]!.ttl = duration;
-    this.solver.setGroundBlast(slot, this.window.worldToUv(position, this.uv), radius / Math.min(this.width, this.depth), (outwardSpeed * this.solver.resolution) / Math.min(this.width, this.depth));
-    return slot;
+  /**
+   * The base of every moving effect: one force on the mist, for the next step only. A line from
+   * `from` to `to` covers everything between, so fast things leave no gaps. Heights count: a force
+   * above the mist reaches down only as far as its radius. Returns false when a step's list is full.
+   */
+  force(force: MistForce): boolean {
+    const velocity = force.velocity ?? this.scratch.subVectors(force.to ?? force.from, force.from);
+    return this.addForce(force.from, force.to ?? force.from, force, velocity, velocity, 0);
   }
 
   /**
-   * A blade stroke: a curved band `halfLength` metres long and `width` metres wide, centred at
-   * `position`, pushing the mist along `yaw` (radians, the actor's facing: +Z at 0, +X at π/2)
-   * at `speed` m/s for `duration` seconds. Shares the five blast slots. Conservative transport
-   * carves a visible gap through uniform mist, which a plain velocity push cannot.
+   * Something flying or running through the mist: a bullet, an arrow, a dash. Report where it is
+   * every frame under its own key; the mist feels the whole way from the last report to this one,
+   * and the speed comes from it. The track ends when the reports stop, or with `endTrack`.
    */
-  slash(position: THREE.Vector3, yaw: number, halfLength: number, width: number, speed: number, duration = 0.2): number {
-    const slot = this.allocate(this.blasts, null);
-    this.blasts[slot]!.ttl = duration;
-    this.forward.set(Math.sin(yaw), Math.cos(yaw));
-    this.solver.setGroundSlash(slot, this.window.worldToUv(position, this.uv), halfLength, width, this.forward, (speed * this.solver.resolution) / Math.min(this.width, this.depth));
-    return slot;
+  trail(key: string, position: THREE.Vector3, touch: MistTouch): void {
+    this.report(key, 'trail', [position], touch);
+  }
+
+  /**
+   * A weapon's edge: report where its hilt and tip are every frame of the swing (two bones, two
+   * sockets). Everything the edge sweeps over since the last report is cut and dragged along.
+   */
+  blade(key: string, hilt: THREE.Vector3, tip: THREE.Vector3, touch: MistTouch): void {
+    this.report(key, 'blade', [hilt, tip], touch);
+  }
+
+  endTrack(key: string): void {
+    this.tracks.delete(key);
+  }
+
+  /** A blade swung from one direction to another in `duration` seconds, for a host without a weapon to track. */
+  swing(swing: MistSwing): void {
+    this.swings.add({ ...swing, age: 0 });
+  }
+
+  /** A burst from a point: the mist within `radius` metres is thrown outward by about `outwardSpeed * duration` metres. */
+  blast(position: THREE.Vector3, radius: number, outwardSpeed: number, duration = 0.25): void {
+    this.force({ from: position, radius, part: Math.min(outwardSpeed * duration, radius * 0.7), clear: 0.25 });
+  }
+
+  /**
+   * A blade stroke across `yaw` (radians, the actor's facing: +Z at 0, +X at π/2): short for a
+   * `swing` of 115 degrees, right to left, whose middle passes through `position`.
+   */
+  slash(position: THREE.Vector3, yaw: number, halfLength: number, width: number, speed: number, duration = 0.2): void {
+    const reach = halfLength * 1.25;
+    const center = position.clone();
+    center.x -= Math.sin(yaw) * reach * 0.7;
+    center.z -= Math.cos(yaw) * reach * 0.7;
+    this.swing({ center, from: yaw - 1, to: yaw + 1, reach, radius: width * 0.8, duration, push: Math.min(speed * duration * 0.2, 0.6), part: 0.15, stir: 0.35, clear: 0.5 });
   }
 
   /**
@@ -459,13 +546,11 @@ export class GroundMist {
     this.solver.clearGroundObstacle(slot);
   }
 
-  /** Releases every stamp, blast, vortex, mover and obstacle and lets the field dissipate. */
+  /** Releases every stamp, track, swing, vortex, mover and obstacle and lets the field dissipate. */
   clearAll(): void {
     this.stamps.forEach((_, i) => this.clearEmit(i));
-    this.blasts.forEach((s, i) => {
-      s.ttl = 0;
-      this.solver.clearGroundBlast(i);
-    });
+    this.tracks.clear();
+    this.swings.clear();
     this.vortices.forEach((_, i) => this.clearVortex(i));
     for (const key of [...this.movers.keys()]) this.clearMover(key);
     for (const key of [...this.obstacles.keys()]) this.clearObstacle(key);
@@ -486,11 +571,8 @@ export class GroundMist {
       s.ttl -= dt;
       if (s.ttl <= 0) this.clearEmit(i);
     }
-    for (const [i, b] of this.blasts.entries()) {
-      if (b.ttl <= 0) continue;
-      b.ttl -= dt;
-      if (b.ttl <= 0) this.solver.clearGroundBlast(i);
-    }
+    this.runTracks(dt);
+    this.runSwings(dt);
     for (const [i, v] of this.vortices.entries()) {
       if (v.ttl === Infinity || v.ttl <= 0) continue;
       v.ttl -= dt;
@@ -512,6 +594,118 @@ export class GroundMist {
       v.geometry.dispose();
       (v.material as THREE.Material).dispose();
     }
+  }
+
+  private report(key: string, kind: Track['kind'], points: readonly THREE.Vector3[], touch: MistTouch): void {
+    const track = this.tracks.get(key);
+    if (!track || track.kind !== kind) {
+      this.tracks.set(key, { kind, points: points.map((p) => p.clone()), before: points.map((p) => p.clone()), touch, since: 0, idle: 0, moved: false });
+      return;
+    }
+    track.points.forEach((p, i) => p.copy(points[i]!));
+    track.touch = touch;
+    track.moved = true;
+    track.idle = 0;
+  }
+
+  private runTracks(dt: number): void {
+    for (const [key, track] of this.tracks) {
+      track.since += dt;
+      if (!track.moved) {
+        track.idle += dt;
+        if (track.idle > TRACK_TIMEOUT) this.tracks.delete(key);
+        continue;
+      }
+      const { points, before, touch } = track;
+      if (points[0]!.distanceTo(before[0]!) < TRACK_JUMP) {
+        if (track.kind === 'trail') this.sweepPoint(before[0]!, points[0]!, touch, track.since);
+        else this.sweepBlade(before[0]!, before[1]!, points[0]!, points[1]!, touch, track.since);
+      }
+      before.forEach((p, i) => p.copy(points[i]!));
+      track.since = 0;
+      track.moved = false;
+    }
+  }
+
+  private runSwings(dt: number): void {
+    const ends = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()] as const;
+    for (const swing of this.swings) {
+      const duration = Math.max(swing.duration ?? 0.18, 1 / 240);
+      const start = swing.age / duration;
+      swing.age += dt;
+      const end = Math.min(swing.age / duration, 1);
+      // A swing starts and ends at rest, so it is quickest in the middle.
+      const eased = (t: number): number => t * t * (3 - 2 * t);
+      const [low, high] = typeof swing.height === 'number' || !swing.height ? [swing.height ?? 0.4, swing.height ?? 0.4] as const : swing.height;
+      const pose = (t: number, hilt: THREE.Vector3, tip: THREE.Vector3): void => {
+        const share = eased(t);
+        const yaw = THREE.MathUtils.lerp(swing.from, swing.to, share);
+        const y = swing.center.y + THREE.MathUtils.lerp(low, high, share);
+        const inner = swing.inner ?? swing.reach / 3;
+        hilt.set(swing.center.x + Math.sin(yaw) * inner, y, swing.center.z + Math.cos(yaw) * inner);
+        tip.set(swing.center.x + Math.sin(yaw) * swing.reach, y, swing.center.z + Math.cos(yaw) * swing.reach);
+      };
+      // Pieces of at most 20 degrees keep the arc round on a slow frame.
+      const pieces = Math.max(1, Math.ceil(Math.abs((eased(end) - eased(start)) * (swing.to - swing.from)) / 0.35));
+      for (let i = 0; i < pieces; i++) {
+        pose(THREE.MathUtils.lerp(start, end, i / pieces), ends[0], ends[1]);
+        pose(THREE.MathUtils.lerp(start, end, (i + 1) / pieces), ends[2], ends[3]);
+        this.sweepBlade(ends[0], ends[1], ends[2], ends[3], swing, dt / pieces);
+      }
+      if (end >= 1) this.swings.delete(swing);
+    }
+  }
+
+  private sweepPoint(from: THREE.Vector3, to: THREE.Vector3, touch: MistTouch, seconds: number): void {
+    const motion = this.scratch.subVectors(to, from);
+    const heading = motion.clone();
+    this.addForce(from, to, touch, heading, motion.divideScalar(Math.max(seconds, 1 / 240)), 0);
+  }
+
+  /** The area a blade covers between two poses, as overlapping strokes side by side from hilt to tip. */
+  private sweepBlade(hiltA: THREE.Vector3, tipA: THREE.Vector3, hiltB: THREE.Vector3, tipB: THREE.Vector3, touch: MistTouch, seconds: number): void {
+    const strokes = THREE.MathUtils.clamp(Math.ceil(hiltB.distanceTo(tipB) / Math.max(touch.radius * 0.9, 0.05)), 1, 8);
+    const from = new THREE.Vector3();
+    const to = new THREE.Vector3();
+    const edge = new THREE.Vector3().subVectors(tipB, hiltB).setY(0).normalize();
+    for (let i = 0; i < strokes; i++) {
+      const share = strokes === 1 ? 0.5 : i / (strokes - 1);
+      from.lerpVectors(hiltA, tipA, share);
+      to.lerpVectors(hiltB, tipB, share);
+      const motion = to.clone().sub(from);
+      this.addForce(from, to, touch, motion, motion.clone().divideScalar(Math.max(seconds, 1 / 240)), share, edge);
+    }
+  }
+
+  /** Radius left of a force at a point once its height above the mist is taken off. */
+  private reachAt(point: THREE.Vector3, radius: number): number {
+    const top = this.frame.terrain.sample(point.x, point.z) + this.baseHeight + this.height * 0.75;
+    const gap = Math.max(0, point.y - top);
+    return gap >= radius ? 0 : Math.sqrt(radius * radius - gap * gap);
+  }
+
+  /** `fling` is how far along a blade this stroke lies: its share of `part` goes toward the tip instead of aside. */
+  private addForce(from: THREE.Vector3, to: THREE.Vector3, touch: MistTouch, heading: THREE.Vector3, velocity: THREE.Vector3, fling: number, edge?: THREE.Vector3): boolean {
+    const ra = this.reachAt(from, touch.radius);
+    const rb = this.reachAt(to, touch.radius);
+    if (ra <= 0 && rb <= 0) return true;
+    const c = this.window.getCenter();
+    const reach = touch.radius * 1.5;
+    if (Math.max(from.x, to.x) + reach < c.x - this.width / 2 || Math.min(from.x, to.x) - reach > c.x + this.width / 2) return true;
+    if (Math.max(from.z, to.z) + reach < c.y - this.depth / 2 || Math.min(from.z, to.z) - reach > c.y + this.depth / 2) return true;
+    const length = Math.hypot(heading.x, heading.z);
+    const push = length > 1e-5 ? (touch.push ?? 0) / length : 0;
+    const part = touch.part ?? 0;
+    const speed = Math.hypot(velocity.x, velocity.z);
+    const stir = (touch.stir ?? 0) * Math.min(1, STIR_LIMIT / Math.max(speed * (touch.stir ?? 0), 1e-5));
+    return this.solver.forces.add({
+      ax: from.x - c.x, ay: from.z - c.y, bx: to.x - c.x, by: to.z - c.y, ra, rb,
+      shoveX: heading.x * push + (edge ? edge.x * part * fling : 0),
+      shoveY: heading.z * push + (edge ? edge.z * part * fling : 0),
+      part: edge ? 0 : part,
+      airX: velocity.x * stir, airY: velocity.z * stir, swirl: touch.swirl ?? 0,
+      clear: THREE.MathUtils.clamp(touch.clear ?? 0, 0, 1), ragged: THREE.MathUtils.clamp(touch.ragged ?? 0.6, 0, 1),
+    });
   }
 
   private applyRecovery(): void {

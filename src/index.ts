@@ -12,7 +12,9 @@
  *   mist.update(dt); // every frame, before renderer.render()
  */
 export { GroundMist } from './GroundMist';
-export type { GroundMistOptions, MistEmitOptions } from './GroundMist';
+export type { GroundMistOptions, MistEmitOptions, MistForce, MistSwing, MistTouch } from './GroundMist';
+export { ForceField, FORCE_CAPACITY } from './ForceField';
+export type { FieldForce } from './ForceField';
 export { mistMarch, mistWindowUv, createMistFrame, setMistFrameWindow, sampleField } from './MistMarch';
 export type { MistFrame, MistFrameOptions, MistMarchInputs, MistPointLight, MistUniform, MistIntUniform } from './MistMarch';
 export { fieldSample } from './FieldSampler';

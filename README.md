@@ -36,15 +36,54 @@ mist.setLighting('#a9c0cb', '#fffaf0', sunTravel);     // shade colour, sun colo
 mist.setLook({ lobes: 0.42, wisps: 0.9, relief: 0.6, glow: 0.6, billowSize: 2.2 }); // the stylised defaults; the first four at 0 = a plain sheet
 mist.emit(position, 0.8, 1, { heat: 1.2, duration: 1.5 }); // a smoke source for 1.5 s
 mist.blast(position, 2.5, 5);                           // shove the mist outward
-mist.slash(position, yaw, 2.2, 0.5, 9);                 // a blade stroke: a curved band, 2.2 m half-length
+mist.slash(position, yaw, 2.2, 0.5, 9);                 // shorthand for a swing across `yaw`; see Forces
 mist.vortex(position, 3, 4, 0.6, 1.5, 'orbit');         // a swirl: 4 m/s at the rim, drawn in, keyed
 mist.mover('player', position, velocity, 0.7);          // parts the mist ahead, a wake behind; every frame while moving
 mist.setObstacle('pillar-nw', position, 1.1);           // the mist flows around it
 mist.update(dt);                                        // before renderer.render()
 ```
 
-Slot counts: 8 emits, 5 blasts/slashes, 3 vortices, and `movers` / `obstacles` chosen at construction
+Slot counts: 8 emits, 128 forces per step, 3 vortices, and `movers` / `obstacles` chosen at construction
 (default 4 each, up to 12; every slot is unrolled into the solver shader, so size them for the host).
+
+### Forces: bullets, blades, skills
+
+Anything that moves can push the mist. The host reports where things are; what they do to the mist is a
+plain object it can keep beside its weapons and skills:
+
+```ts
+import type { MistTouch } from 'ninja3js';
+
+const bolt: MistTouch = { radius: 0.5, part: 0.32, push: 0.1, stir: 0.3, clear: 0.2 };
+const edge: MistTouch = { radius: 0.3, push: 0.22, part: 0.18, stir: 0.45, clear: 0.5, ragged: 0.9 };
+
+// Every frame while it exists, under its own key. The mist feels the whole way since the last report.
+mist.trail(bullet.id, bullet.position, bolt);           // bullets, arrows, dashes, orbiting orbs
+mist.blade(actor.id, hiltPosition, tipPosition, edge);  // the real edge of a weapon, from two bones or sockets
+
+// Without a weapon to track: from one direction to another, in its own time.
+mist.swing({ center: actor.position, from: yaw - 1.3, to: yaw + 1.3, reach: 1.8, duration: 0.2, ...edge });
+
+// One step, any shape: a point bursts outward, a line parts to both sides.
+mist.force({ from: position, radius: 2.6, part: 1.3, clear: 0.35 });
+mist.force({ from: muzzle, to: target, radius: 0.6, part: 0.5 });                    // a beam
+mist.force({ from: a, to: b, radius: 1, push: 1.5, velocity: direction });           // a wall of wind
+```
+
+| Field | What it does |
+| --- | --- |
+| `radius` | reach around the path, metres |
+| `push` | metres the mist is carried along with the motion |
+| `part` | metres it is moved aside: off a path, outward from a point, toward a blade's tip |
+| `stir` | share of the thing's speed the air takes on, which curls the mist behind it |
+| `swirl` | m/s at which the air circles the path or point |
+| `clear` | share of the mist scattered for good; it returns at the ambient's pace |
+| `ragged` | how torn the edge is |
+
+Distances are how far the mist ends up moved, so a force looks the same at 30 and at 144 frames per
+second. Heights count: a bolt flying above the mist only reaches down as far as its radius, and a high
+swing leaves the mist alone. All forces are gathered in one pass, which is skipped when nothing moves.
+`fog.html?range` shows them (keys 1 to 4), and `tools/force-validation.ts` checks them on the GPU.
 
 ### Mist on hills
 
