@@ -35,6 +35,7 @@ import {
   viewportLinearDepth,
 } from 'three/tsl';
 import { ForceField } from './ForceField';
+import type { MistBarrier } from './MistBarrier';
 import type { TerrainHeight } from './TerrainHeight';
 
 export interface FluidFireOptions {
@@ -63,6 +64,8 @@ export interface FluidFireOptions {
   obstacleSlots?: number;
   /** Fixed outward and slash pushes (setGroundBlast, setGroundSlash); 0 leaves them out of the shaders. Default 5. */
   blastSlots?: number;
+  /** Walls the mist neither stands in nor passes. */
+  barrier?: MistBarrier;
   /** Ground the mist drains down; without one there is no drain pass. */
   terrain?: TerrainHeight;
 }
@@ -157,6 +160,7 @@ export class FluidFire {
   /** Moving forces (bullets, blades, skills); see ForceField. */
   readonly forces: ForceField;
   private readonly blastSlots: number;
+  private readonly barrier: MistBarrier | undefined;
   readonly group = new THREE.Group();
 
   readonly parameters: FluidFireParameters = {
@@ -345,6 +349,7 @@ export class FluidFire {
     this.moverPhase = Array.from({ length: this.moverSlots }, (_, i) => i * 2.4);
     this.uGroundObstacleShape = Array.from({ length: this.obstacleSlots }, () => uniform(new THREE.Vector4(0.5, 0.5, 0.01, 0)));
     this.blastSlots = THREE.MathUtils.clamp(Math.round(options.blastSlots ?? GROUND_BLAST_COUNT), 0, GROUND_BLAST_COUNT);
+    this.barrier = options.barrier;
     this.forces = new ForceField(renderer, this.resolution, this.width, this.height);
     if (options.bounds) this.setBounds(options.bounds);
 
@@ -1214,6 +1219,10 @@ export class FluidFire {
       const shape = this.uGroundObstacleShape[index]!;
       const influence = smoothstep(shape.z, shape.z.mul(0.78), distance(fieldUv, shape.xy)).mul(shape.w);
       mask.assign(max(mask, influence));
+    }
+    if (this.barrier) {
+      const world = fieldUv.sub(0.5).mul(vec2(this.width, this.height)).add(this.uAmbientOrigin);
+      mask.assign(max(mask, float(1).sub(this.barrier.open(world))));
     }
     return includeRoom ? mask.max(float(1).sub(this.roomMask(fieldUv))) : mask;
   }

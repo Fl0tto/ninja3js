@@ -10,6 +10,20 @@ import { mistBillowTexture, mistRollTexture, mistWispTexture } from './MistNoise
 
 type TSLNode = any;
 
+/** What a host's own full-screen pass knows about a pixel; see `MistSurface.compose`. */
+export interface MistComposeInputs {
+  /** The scene camera's position. In a full-screen quad `cameraPosition` is the quad's own camera. */
+  origin: TSLNode;
+  /** Unit ray through the pixel, world space. */
+  direction: TSLNode;
+  /** Metres along that ray to the camera's near plane. */
+  near: TSLNode;
+  /** Metres along that ray to the opaque scene; very large for the sky. */
+  opaqueDistance: TSLNode;
+  /** The pixel on the screen, 0..1; `screenUV` when omitted. */
+  uv?: TSLNode;
+}
+
 export interface MistSurfaceOptions {
   /** Texels per side of the baked height map. */
   resolution?: number;
@@ -17,6 +31,8 @@ export interface MistSurfaceOptions {
   segments?: number;
   /** Most march steps a pixel may take; from above most stop well short of it. */
   steps?: number;
+  /** false adds no full-screen pass to `group`: the host blends `compose()` into a pass of its own. */
+  render?: boolean;
 }
 
 /** Metres of mist that count as opaque for `veil()`. */
@@ -52,6 +68,10 @@ export class MistSurface {
   readonly puffiness: MistUniform<number> = uniform(0.2);
   /** How translucent thin mist is, 0..1: 0 is equally thick everywhere, 1 thins out to a haze. */
   readonly haze: MistUniform<number> = uniform(0.85);
+  /** 0 is densest near the ground, 1 near the top, with the mist thinning out below: it floats rather than lies. */
+  readonly lift: MistUniform<number> = uniform(0);
+  /** Weight of the largest, slowest noise layer, 0..1: whole areas swell and sink. */
+  readonly swell: MistUniform<number> = uniform(0.35);
   /** Light thrown up by the ground, which colours low and thin mist. */
   readonly bounce: MistUniform<THREE.Color> = uniform(new THREE.Color(0, 0, 0));
   private readonly frame: MistFrame;
@@ -82,10 +102,12 @@ export class MistSurface {
     this.sheet = new THREE.Mesh(new THREE.PlaneGeometry(mist.width, mist.depth, segments, segments).rotateX(-Math.PI / 2), this.makeSheet());
     this.sheet.frustumCulled = false;
     this.sheetScene.add(this.sheet);
-    const pass = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.makePass());
-    pass.frustumCulled = false;
-    pass.renderOrder = 4;
-    this.group.add(pass);
+    if (options.render ?? true) {
+      const pass = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.makePass());
+      pass.frustumCulled = false;
+      pass.renderOrder = 4;
+      this.group.add(pass);
+    }
     this.group.name = 'ninja3js mist surface';
   }
 
@@ -106,12 +128,15 @@ export class MistSurface {
     renderer.getDrawingBufferSize(size);
     if (front.width !== size.x || front.height !== size.y) front.setSize(size.x, size.y);
     const target = renderer.getRenderTarget();
+    const mrt = renderer.getMRT();
+    renderer.setMRT(null);
     const alpha = renderer.getClearAlpha();
     renderer.getClearColor(this.clearColor as any);
     renderer.setRenderTarget(front);
     renderer.setClearColor(0x000000, 0);
     renderer.render(this.sheetScene, camera);
     renderer.setRenderTarget(target);
+    renderer.setMRT(mrt);
     renderer.setClearColor(this.clearColor, alpha);
   }
 
@@ -131,6 +156,34 @@ export class MistSurface {
         optical.addAssign(at.thickness.mul(step));
       }
       return exp(optical.mul(this.extinction).negate()).mul(this.frame.opacityScale).add(float(1).sub(this.frame.opacityScale));
+    })();
+  }
+
+  /**
+   * The mist in front of a pixel for a host that draws it in a pass of its own (a look pass with its
+   * own depth): `vec4(radiance, opacity)`, radiance un-premultiplied, so `mix(colour, mist.rgb, mist.a)`.
+   */
+  compose(inputs: MistComposeInputs): TSLNode {
+    const { frame } = this;
+    return Fn(() => {
+      const origin = inputs.origin.toVar();
+      const direction = inputs.direction.toVar();
+      const near = inputs.near.toVar();
+      // A little slack: the sheet's straight edges may cross the near plane just before the baked curve does.
+      const inside = this.look(origin.add(direction.mul(near))).below.greaterThan(-0.08);
+      const start = inside.select(near, (texture(this.front.texture, inputs.uv ?? screenUV) as TSLNode).level(0).r).toVar();
+      // The scene behind, or the way out of the box that holds the mist.
+      const half = frame.extent.mul(0.5);
+      const steer = (d: TSLNode): TSLNode => d.greaterThan(0).select(d.max(0.00001), d.min(-0.00001));
+      const exit = (d: TSLNode, from: TSLNode, low: TSLNode, high: TSLNode): TSLNode => d.greaterThan(0).select(high, low).sub(from).div(steer(d));
+      const top = frame.heights.w.add(frame.heights.x).add(frame.heights.y.mul(1.1));
+      const end = inputs.opaqueDistance
+        .min(exit(direction.x, origin.x, frame.worldCenter.x.sub(half.x), frame.worldCenter.x.add(half.x)))
+        .min(exit(direction.z, origin.z, frame.worldCenter.y.sub(half.y), frame.worldCenter.y.add(half.y)))
+        .min(exit(direction.y, origin.y, frame.heights.z.sub(1), top)).toVar();
+      const mist = vec4(0).toVar();
+      If(start.greaterThan(0).and(end.greaterThan(start)), () => { mist.assign(this.march(origin, direction, start, end)); });
+      return mist;
     })();
   }
 
@@ -156,11 +209,13 @@ export class MistSurface {
     const height = point.y.sub(frame.heights.z).sub(here.a).sub(frame.heights.x);
     const below = here.r.sub(height).toVar();
     const carried = point.xz.sub(frame.drift);
-    const wispAt = vec3(carried.x, height.mul(1.3), carried.y).mul(float(0.65).div(frame.billowSize)).sub(vec3(0.011, 0.016, -0.008).mul(frame.time));
+    const wispAt = vec3(carried.x, height.mul(1.3), carried.y).mul(float(0.65).div(frame.billowSize)).sub(vec3(0.011, 0.016, -0.008).mul(frame.churn));
     const wisp = (texture3D(mistWispTexture(), wispAt) as TSLNode).level(float(0)).r;
     const torn = below.sub(float(1).sub(wisp).mul(frame.wisps).mul(0.12));
     const thin = mix(float(1), smoothstep(0, 0.55, here.g).mul(0.9).add(0.1), this.haze);
-    return { below, thickness: smoothstep(0, this.softness, torn).mul(thin).mul(smoothstep(0.02, 0.2, here.r)) };
+    // Lifted mist keeps about the same opacity from above: what it loses near the ground it gains at the top.
+    const lifted = mix(float(1), smoothstep(0, 0.75, height.div(here.r.max(0.05))).mul(1.8), this.lift);
+    return { below, thickness: smoothstep(0, this.softness, torn).mul(thin).mul(lifted).mul(smoothstep(0.02, 0.2, here.r)) };
   }
 
   /**
@@ -168,7 +223,7 @@ export class MistSurface {
    * follow the height map: short near the surface, longer deep inside or high above it. Each billow
    * is shaded once, where the ray enters it. Returns `vec4(radiance, opacity)`, un-premultiplied.
    */
-  private march(direction: TSLNode, start: TSLNode, end: TSLNode): TSLNode {
+  private march(origin: TSLNode, direction: TSLNode, start: TSLNode, end: TSLNode): TSLNode {
     const { frame } = this;
     const noise = screenCoordinate.xy.dot(vec2(0.06711056, 0.00583715)).fract().mul(52.9829189).fract();
     const offset = mix(float(0.5), noise, frame.jitter).toVar();
@@ -187,7 +242,7 @@ export class MistSurface {
       // In the open only the way up to the sample is known to be clear, so go no further than that.
       const open = clear.greaterThan(0.0002);
       const here = at.add(reach.mul(open.select(offset.mul(0.5).add(0.5), offset))).toVar();
-      const point = cameraPosition.add(direction.mul(here)).toVar();
+      const point = origin.add(direction.mul(here)).toVar();
       const look = this.look(point);
       const below = look.below;
       If(below.greaterThan(0), () => {
@@ -204,7 +259,7 @@ export class MistSurface {
       clear.assign(below.greaterThan(0).select(float(0), below.negate().max(0.0001)));
       seen.assign(here);
       at.assign(below.greaterThan(0).select(at.add(reach), here));
-const wanted = below.greaterThan(0).select(below.mul(0.35).add(0.07), below.negate().add(0.08)).add(at.mul(0.006));
+      const wanted = below.greaterThan(0).select(below.mul(0.35).add(0.07), below.negate().add(0.08)).add(at.mul(0.006));
       // A ray skimming the mist for metres stretches its last steps rather than stopping short.
       step.assign(wanted.max(end.sub(at).div(float(this.steps).sub(float(i)))));
     });
@@ -277,9 +332,12 @@ const wanted = below.greaterThan(0).select(below.mul(0.35).add(0.07), below.nega
         const p = phase.add(offset).fract();
         const xz = anchored.sub(flow.mul(p.sub(0.5)).mul(this.flowTime));
         const turned = vec2(xz.x.mul(0.8).sub(xz.y.mul(0.6)), xz.x.mul(0.6).add(xz.y.mul(0.8)));
-        const roll = sampleField(mistRollTexture(), xz.mul(scale).add(vec2(0.004, 0.0027).mul(frame.time))).r;
-        const puff = sampleField(mistBillowTexture(), turned.mul(scale.mul(1.7)).sub(vec2(0.006, 0.004).mul(frame.time))).r;
-        return mix(roll, puff, this.puffiness).mul(float(1).sub(p.mul(2).sub(1).abs()));
+        // Three sizes sliding past each other, metres per second at pace 1: that alone keeps still air alive.
+        const slide = (x: number, z: number): TSLNode => vec2(x, z).mul(frame.churn);
+        const wide = sampleField(mistRollTexture(), (vec2(xz.y, xz.x) as TSLNode).sub(slide(0.17, 0.08)).mul(scale.mul(0.37))).r;
+        const roll = sampleField(mistRollTexture(), xz.sub(slide(-0.07, 0.13)).mul(scale)).r;
+        const puff = sampleField(mistBillowTexture(), turned.sub(slide(0.1, -0.12)).mul(scale.mul(1.7))).r;
+        return mix(mix(roll, puff, this.puffiness), wide, this.swell).mul(float(1).sub(p.mul(2).sub(1).abs()));
       };
       const detail = layer(0).add(layer(0.5)).toVar();
       const edge = uv.min(float(1).sub(uv));
@@ -317,27 +375,14 @@ const wanted = below.greaterThan(0).select(below.mul(0.35).add(0.07), below.nega
     const view = cameraProjectionMatrixInverse.mul(vec4(positionGeometry.xy, 0.5, 1)).toVar();
     // On the near plane, so it interpolates exactly.
     const nearPoint = varying(cameraWorldMatrix.mul(vec4(view.xyz.div(view.z.negate()).mul(cameraNear), 1)).xyz) as TSLNode;
-    const front = texture(this.front.texture, screenUV) as TSLNode;
     material.vertexNode = vec4(positionGeometry.xy, 0.5, 1) as TSLNode;
     material.fragmentNode = Fn(() => {
       const toNear = nearPoint.sub(cameraPosition).toVar();
       const near = toNear.length().toVar();
       const direction = toNear.div(near).toVar();
-      const sheet = front.r.toVar();
-      const inside = this.look(nearPoint).below.greaterThan(0);
-      const start = inside.select(near, sheet).toVar();
-      // The scene behind, or the way out of the box that holds the mist.
-      const { frame } = this;
-      const half = frame.extent.mul(0.5);
-      const steer = (d: TSLNode): TSLNode => d.greaterThan(0).select(d.max(0.00001), d.min(-0.00001));
-      const exit = (d: TSLNode, from: TSLNode, low: TSLNode, high: TSLNode): TSLNode => d.greaterThan(0).select(high, low).sub(from).div(steer(d));
-      const top = frame.heights.w.add(frame.heights.x).add(frame.heights.y.mul(1.1));
-      const end = this.opaqueDistance(direction)
-        .min(exit(direction.x, cameraPosition.x, frame.worldCenter.x.sub(half.x), frame.worldCenter.x.add(half.x)))
-        .min(exit(direction.z, cameraPosition.z, frame.worldCenter.y.sub(half.y), frame.worldCenter.y.add(half.y)))
-        .min(exit(direction.y, cameraPosition.y, frame.heights.z.sub(1), top)).toVar();
-      Discard(start.lessThanEqual(0).or(end.lessThanEqual(start)));
-      return this.march(direction, start, end);
+      const mist = this.compose({ origin: cameraPosition, direction, near, opaqueDistance: this.opaqueDistance(direction) }).toVar();
+      Discard(mist.a.lessThanEqual(0));
+      return mist;
     })();
     material.transparent = true;
     material.depthWrite = false;

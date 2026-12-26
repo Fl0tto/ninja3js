@@ -91,6 +91,7 @@ mist.setWind(new THREE.Vector3(0.3, 0, -0.1));
 rocks.forEach(([x, z, r], i) => mist.setObstacle(`rock${i}`, new THREE.Vector3(x, 0, z), r * 0.8));
 const surface = new MistSurface(renderer, mist, { segments: 200, resolution: 320, steps: Number(query.get("steps") ?? 40) });
 surface.bounce.value.set('#8a5f3e');
+surface.lift.value = Number(query.get('lift') ?? 0);
 scene.add(mist.group, surface.group);
 
 // Ordinary transparent effects: a halo round the lantern, and sparks that hang in and above the mist.

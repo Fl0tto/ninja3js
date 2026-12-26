@@ -162,9 +162,29 @@ surface.update(camera);
 ```
 
 Transparent effects need a `renderOrder` above 4 and `opacity * surface.veil()` to sink into the mist.
-The look is in live uniforms: `extinction`, `softness`, `haze`, `puffiness`, `bump`, `flowTime`, `bounce`.
-It reads the scene's depth through `viewportLinearDepth`, so a host whose depth cannot be sampled
-(webmmo-v2's look pass) still needs `mistMarch`.
+The look is in live uniforms: `extinction`, `softness`, `haze`, `puffiness`, `bump`, `flowTime`, `bounce`,
+`lift` (0 is densest near the ground, 1 near the top) and `swell` (the largest noise layer). Three noise
+sizes slide over each other even in still air; `mist.setPace()` sets how fast.
+
+A host with a look pass and a depth of its own takes the mist as a node instead of the extra pass:
+
+```ts
+const surface = new MistSurface(renderer, mist, { render: false });
+// in its full-screen pass; origin and direction are the scene camera's, not the quad's
+const fog = surface.compose({ origin, direction, near, opaqueDistance });
+colour = mix(colour, fog.rgb, fog.a);
+```
+
+### Walls
+
+```ts
+import { MistBarrier, mistBarrierGrid } from 'ninja3js';
+
+const barrier = new MistBarrier(mistBarrierGrid(floorBoxes, wallBoxes)); // { minX, minZ, maxX, maxZ } in world metres
+const mist = new GroundMist(renderer, { barrier, render: false });
+```
+
+The mist stays on the floors, and nothing pushes it through a wall.
 
 `fog.html` compares the two: M switches, C cycles the camera (behind, low, inside the mist),
 `?terrain=hills` puts it on hills.

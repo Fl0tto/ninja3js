@@ -91,6 +91,8 @@ export interface MistFrame {
   billowSize: MistUniform<number>;
   /** Seconds of slow churn, so the billows roll even without wind; GroundMist advances it. */
   time: MistUniform<number>;
+  /** Seconds of the drift between the noise layers, at the pace the host set; GroundMist advances it. */
+  churn: MistUniform<number>;
   pointLights: readonly MistPointLight[];
 }
 
@@ -143,6 +145,7 @@ export function createMistFrame(options: MistFrameOptions = {}): MistFrame {
     glow: uniform(0.6),
     billowSize: uniform(2.2),
     time: uniform(0),
+    churn: uniform(0),
     pointLights: Array.from({ length: 3 }, () => ({
       positionRange: uniform(new THREE.Vector4(0, 0, 0, 1)),
       radiance: uniform(new THREE.Color(0, 0, 0)),

@@ -2,6 +2,7 @@ import * as THREE from 'three/webgpu';
 import { Fn, cameraFar, cameraNear, cameraPosition, cameraViewMatrix, positionWorld, texture, vec4, viewportLinearDepth } from 'three/tsl';
 import { FluidFire, GROUND_VORTEX_COUNT, type FluidBounds } from './FluidFire';
 import { createMistFrame, mistMarch, setMistFrameWindow, type MistFrame } from './MistMarch';
+import type { MistBarrier } from './MistBarrier';
 import { SimulationWindow } from './SimulationWindow';
 import { flatTerrain, type TerrainHeight } from './TerrainHeight';
 
@@ -54,6 +55,8 @@ export interface GroundMistOptions {
   drag?: number;
   /** How far a mover's wake swings left and right, as a share of its speed (default 0.9): 0 is a straight wake. */
   curl?: number;
+  /** Walls: the mist neither stands in them nor is pushed through them, e.g. `new MistBarrier(mistBarrierGrid(floors, walls))`. */
+  barrier?: MistBarrier;
   /** How fast mist slides down a 45° slope, m/s (default 0.35): it thins on ridges and pools in hollows. 0 is off. */
   drain?: number;
   /** The ambient banks: contrast 0 is a flat sheet, 0.5 deep banks (default 0.35); wavelength in metres (default 12). */
@@ -182,6 +185,7 @@ export class GroundMist {
   private fillLeft = 0;
   private terrainVersion: number | undefined;
   private drain: number;
+  private pace = 1;
   private _visible = true;
 
   /** True when the renderer runs on the WebGPU backend, which the compute solver needs. */
@@ -209,6 +213,7 @@ export class GroundMist {
       moverSlots: options.movers,
       obstacleSlots: options.obstacles,
       blastSlots: 0,
+      barrier: options.barrier,
       terrain: options.frame?.terrain ?? options.terrain,
     });
     const p = this.solver.parameters;
@@ -391,6 +396,11 @@ export class GroundMist {
     this.solver.setMoverCurl(share);
   }
 
+  /** How fast `MistSurface`'s noise layers slide over each other without any wind: 1 is about 0.15 m/s, 0 holds them still. */
+  setPace(pace: number): void {
+    this.pace = Math.max(0, pace);
+  }
+
   /** How fast mist slides downhill (see the options). */
   setDrain(metresPerSecond: number): void {
     this.drain = metresPerSecond;
@@ -564,6 +574,7 @@ export class GroundMist {
     const step = Math.min(Math.max(dt, 1 / 240), 1 / 30);
     this.driftMetres.addScaledVector(this.windMetres, step);
     this.frame.time.value += step;
+    this.frame.churn.value += step * this.pace;
     this.frame.drift.value.copy(this.driftMetres);
     this.solver.setAmbientDrift(this.driftMetres);
     for (const [i, s] of this.stamps.entries()) {
