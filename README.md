@@ -106,6 +106,30 @@ render the fields themselves, configurable `bounds`, an ambient density floor an
 `SimulationWindow`, `TerrainHeight`. Gameplay (the training chamber, sentinel, controls, benchmark
 UI, demo terrain) stays in the demo.
 
+## Mist as a displaced surface
+
+`MistSurface` draws the same fluid as one sheet raised by the mist's density, instead of `GroundMist`'s
+ray-marched box: thin mist is low, wakes and slashes are lit dents and ridges, and the detail is dragged
+along by the flow.
+
+```ts
+const mist = new GroundMist(renderer, { render: false });
+const surface = new MistSurface(renderer, mist);
+surface.bounce.value.set('#8a5f3e'); // the ground's own light in low, thin mist
+scene.add(surface.group);
+// per frame, before rendering the scene
+mist.update(dt);
+surface.update(camera);
+```
+
+Transparent effects need a `renderOrder` above 4 and `opacity * surface.veil()` to sink into the mist.
+The look is in live uniforms: `extinction`, `softness`, `haze`, `puffiness`, `bump`, `flowTime`, `bounce`.
+It reads the scene's depth through `viewportLinearDepth`, so a host whose depth cannot be sampled
+(webmmo-v2's look pass) still needs `mistMarch`.
+
+`fog.html` compares the two: M switches, C cycles the camera (behind, low, inside the mist),
+`?terrain=hills` puts it on hills.
+
 ## The demo
 
 A standalone Three.js/WebGPU prototype of a 2.5D fire-and-smoke pipeline:

@@ -4,6 +4,7 @@ const BILLOW_SIZE = 128;
 const WISP_SIZE = 40;
 let billows: THREE.DataTexture | null = null;
 let wisps: THREE.Data3DTexture | null = null;
+let rolls: THREE.DataTexture | null = null;
 
 /** Deterministic hash of a lattice cell, 0..1. */
 function hash(x: number, y: number, z: number, seed: number): number {
@@ -85,4 +86,34 @@ export function mistWispTexture(): THREE.Data3DTexture {
   const map = finish(new THREE.Data3DTexture(toBytes(values), WISP_SIZE, WISP_SIZE, WISP_SIZE), 'ninja3js mist wisps');
   map.wrapR = THREE.RepeatWrapping;
   return (wisps = map);
+}
+
+/** Tileable smooth value noise, 0..1. */
+function swell(u: number, v: number, cells: number, seed: number): number {
+  const x = u * cells;
+  const y = v * cells;
+  const cx = Math.floor(x);
+  const cy = Math.floor(y);
+  const ease = (t: number): number => t * t * t * (t * (t * 6 - 15) + 10);
+  const at = (i: number, j: number): number => hash((((cx + i) % cells) + cells) % cells, (((cy + j) % cells) + cells) % cells, 0, seed);
+  const fx = ease(x - cx);
+  const fy = ease(y - cy);
+  return THREE.MathUtils.lerp(THREE.MathUtils.lerp(at(0, 0), at(1, 0), fx), THREE.MathUtils.lerp(at(0, 1), at(1, 1), fx), fy);
+}
+
+/**
+ * Soft drifting masses without the creases between puffs: smooth noise bent by more smooth noise,
+ * so it folds and trails like settled fog. Built once and shared.
+ */
+export function mistRollTexture(): THREE.DataTexture {
+  if (rolls) return rolls;
+  const values = new Float32Array(BILLOW_SIZE ** 2);
+  for (let i = 0; i < values.length; i++) {
+    const u = (i % BILLOW_SIZE) / BILLOW_SIZE;
+    const v = Math.floor(i / BILLOW_SIZE) / BILLOW_SIZE;
+    const bentU = u + (swell(u, v, 4, 11) - 0.5) * 0.22;
+    const bentV = v + (swell(u, v, 4, 12) - 0.5) * 0.22;
+    values[i] = swell(bentU, bentV, 4, 13) * 0.6 + swell(bentU, bentV, 8, 14) * 0.27 + swell(bentU, bentV, 16, 15) * 0.13;
+  }
+  return (rolls = finish(new THREE.DataTexture(toBytes(values), BILLOW_SIZE, BILLOW_SIZE), 'ninja3js mist rolls'));
 }

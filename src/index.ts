@@ -31,3 +31,4 @@ export { heightfieldTerrain, HeightfieldTerrain } from './HeightfieldTerrain';
 export type { HeightGrid } from './HeightfieldTerrain';
 export { attackEnvelope } from './AttackEnvelope';
 export { slashDistance, slashDistanceNode, slashProfile } from './SlashShape';
+export { MistSurface, type MistSurfaceOptions } from './MistSurface';
