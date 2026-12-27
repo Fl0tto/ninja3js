@@ -1,11 +1,13 @@
 import * as THREE from 'three/webgpu';
-import { Fn, cameraFar, cameraNear, cameraPosition, cameraViewMatrix, positionWorld, texture, vec4, viewportLinearDepth } from 'three/tsl';
+import { Fn, cameraFar, cameraNear, cameraPosition, cameraViewMatrix, float, positionWorld, smoothstep, texture, vec4, viewportLinearDepth } from 'three/tsl';
 import { BendField } from './BendField';
 import { FluidFire, GROUND_VORTEX_COUNT, type FluidBounds } from './FluidFire';
 import { createMistFrame, mistMarch, setMistFrameWindow, type MistFrame } from './MistMarch';
 import type { MistBarrier } from './MistBarrier';
 import { SimulationWindow } from './SimulationWindow';
 import { flatTerrain, type TerrainHeight } from './TerrainHeight';
+
+type TSLNode = any;
 
 export interface GroundMistOptions {
   /** Field texture resolution (square). 128 is plenty for a 16 m arena. */
@@ -179,6 +181,7 @@ export class GroundMist {
   private readonly movers = new Map<string, number>();
   private readonly obstacles = new Map<string, number>();
   private readonly scrolling: boolean;
+  private readonly barrier: MistBarrier | undefined;
   private readonly uv = new THREE.Vector2();
   private readonly cells = new THREE.Vector2();
   private readonly forward = new THREE.Vector2();
@@ -207,6 +210,7 @@ export class GroundMist {
     this.height = options.height ?? 0.9;
     this.baseHeight = options.baseHeight ?? 0.02;
     this.scrolling = options.scrolling ?? false;
+    this.barrier = options.barrier;
     const resolution = options.resolution ?? 128;
     // The solver keeps its own group in a throwaway scene: its benchmark visuals are off and
     // this class renders the fields itself.
@@ -332,6 +336,21 @@ export class GroundMist {
     this.ambientDensity = density;
     this.applyRecovery();
     this.solver.setAmbientDensity(density, heat);
+  }
+
+  /** Lays the ambient mist down at once, as if it had always been there; call after `setAmbient()` when a place opens. */
+  fill(): void {
+    this.fillLeft = 0;
+    this.applyRecovery();
+    this.solver.fillAmbient();
+  }
+
+  /** The mist that lies undisturbed at a world X/Z, for a shader: the ambient banks where walls and `bounds` allow it, in or out of the window. */
+  restingDensity(worldXZ: TSLNode): TSLNode {
+    const { boundsMin: low, boundsMax: high } = this.frame;
+    const inside = worldXZ.x.greaterThanEqual(low.x).and(worldXZ.x.lessThanEqual(high.x)).and(worldXZ.y.greaterThanEqual(low.y)).and(worldXZ.y.lessThanEqual(high.y)).select(float(1), float(0));
+    const open = this.barrier ? this.barrier.open(worldXZ) : float(1);
+    return this.solver.ambientOver(worldXZ).x.mul(inside).mul(smoothstep(0.2, 0.8, open));
   }
 
   /** Cool and hot mist colours; the temperature channel blends between them. */

@@ -179,6 +179,11 @@ mist.update(dt);
 surface.update(camera);
 ```
 
+The simulated window can stay small in a large place: `new MistSurface(renderer, mist, { range: 120 })` draws
+120 m across, and beyond the window the mist lies at rest, drifting but untouched. Ground that enters a
+`scrolling` window brings its resting mist along. Call `mist.fill()` after `setAmbient()` when a place opens,
+so the window does not start out empty.
+
 Transparent effects need a `renderOrder` above 4 and `opacity * surface.veil()` to sink into the mist.
 The look is in live uniforms: `extinction`, `softness`, `haze`, `puffiness`, `bump`, `flowTime`, `bounce`,
 `lift` (0 is densest near the ground, 1 near the top) and `swell` (the largest noise layer). Three noise

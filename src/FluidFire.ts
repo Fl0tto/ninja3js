@@ -259,6 +259,7 @@ export class FluidFire {
   /** Ground drag on the disturbance, per second: how soon stirred air settles. The wind is not slowed. */
   private readonly uGroundDrag = uniform(0);
   private readonly uScrollCells = uniform(new THREE.Vector2());
+  private fillPending = false;
   private readonly uEmitterUv = uniform(new THREE.Vector2(0.5, 0.045));
   private readonly uPointerUv = uniform(new THREE.Vector2(-10, -10));
   private readonly uPointerVelocity = uniform(new THREE.Vector2());
@@ -430,6 +431,7 @@ export class FluidFire {
         this.scalar[scalarRead]!,
         this.scalar[1 - scalarRead]!,
         `Scroll scalars S${scalarRead}`,
+        true,
       );
       for (let velocityRead = 0; velocityRead < 2; velocityRead += 1) {
         this.advectScalar[scalarRead]![velocityRead] = this.buildScalarAdvection(
@@ -1027,7 +1029,19 @@ export class FluidFire {
     return mix(bottom, top, fraction.y);
   }
 
+  /** The next update starts from the ambient everywhere instead of letting it build up. */
+  fillAmbient(): void {
+    this.fillPending = true;
+  }
+
   private applyPendingFieldScroll(): void {
+    if (this.fillPending) {
+      this.fillPending = false;
+      // As if the window had come from far away: every cell is new.
+      this.uScrollCells.value.set(this.resolution * 4, 0);
+      this.renderer.compute(this.scrollScalar[this.scalarIndex]!);
+      this.scalarIndex = 1 - this.scalarIndex;
+    }
     if (this.pendingScrollCells.lengthSq() === 0) return;
     this.uScrollCells.value.copy(this.pendingScrollCells);
 
@@ -1044,17 +1058,22 @@ export class FluidFire {
     fieldRead: THREE.StorageTexture,
     fieldWrite: THREE.StorageTexture,
     name: string,
+    ambient = false,
   ): ComputeNode {
     const kernel = Fn(() => {
-      const { x, y, indexUv } = this.coordinates();
+      const { x, y, indexUv, fieldUv } = this.coordinates();
       const sourceX = int(x).add(int(this.uScrollCells.x));
       const sourceY = int(y).add(int(this.uScrollCells.y));
+      // The window's own rim is not worth keeping: it was never free to move.
+      const rim = ambient ? 2 : 0;
       const inside = sourceX
-        .greaterThanEqual(0)
-        .and(sourceX.lessThan(this.resolution))
-        .and(sourceY.greaterThanEqual(0))
-        .and(sourceY.lessThan(this.resolution));
+        .greaterThanEqual(rim)
+        .and(sourceX.lessThan(this.resolution - rim))
+        .and(sourceY.greaterThanEqual(rim))
+        .and(sourceY.lessThan(this.resolution - rim));
       const shifted = vec4(0).toVar('shiftedField');
+      // Ground that comes into the window brings the mist that lies there; it would take seconds to build up.
+      if (ambient) shifted.x.assign(this.ambientAt(fieldUv).x.mul(float(1).sub(this.groundObstacleMask(fieldUv))));
 
       If(inside, () => {
         shifted.assign(textureLoad(
@@ -1246,7 +1265,12 @@ export class FluidFire {
 
   /** The ambient mist at a field position: the world-anchored banks the wind carries (the drift). */
   private ambientAt(fieldUv: TSLNode): TSLNode {
-    const world: TSLNode = fieldUv.sub(0.5).mul(vec2(this.width, this.height)).add(this.uAmbientOrigin).sub(this.uAmbientDrift);
+    return this.ambientOver(fieldUv.sub(0.5).mul(vec2(this.width, this.height)).add(this.uAmbientOrigin));
+  }
+
+  /** The same at a world X/Z, which may lie far outside the window: the ambient is anchored in the world. */
+  ambientOver(worldXZ: TSLNode): TSLNode {
+    const world: TSLNode = worldXZ.sub(this.uAmbientDrift);
     // Three sizes of one tileable noise, turned against each other and at scales with no common multiple, so
     // the sum never lines up with itself; two broader ones bend them, which breaks up the lattice they share.
     const layer = (at: TSLNode, angle: number, size: number, slide: [number, number], shift: [number, number]): TSLNode =>
@@ -1510,8 +1534,9 @@ export class FluidFire {
         advected.assign(vec2(0));
       });
 
+      // The rim holds the ambient, not a bare strip that would be carried inward.
       If(this.isBoundary(x, y), () => {
-        advected.assign(vec2(0));
+        advected.assign(vec2(ambient.mul(float(1).sub(this.groundObstacleMask(fieldUv))), 0));
       });
 
       textureStore(scalarWrite, indexUv, vec4((mix as any)(advected, this.roundToHalf(advected), this.uGroundFlow), 0, 1)).toWriteOnly();
